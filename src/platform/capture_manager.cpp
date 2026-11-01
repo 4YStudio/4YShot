@@ -17,6 +17,7 @@
 #include <QVariantMap>
 #include <poll.h>
 #include <unistd.h>
+#include <sys/socket.h>
 #include <cerrno>
 #include <algorithm>
 #include <cstring>
@@ -27,9 +28,13 @@ CaptureManager::CaptureManager(QObject* parent) : QObject(parent) {
 }
 
 void CaptureManager::warmUp() {
-    // Non-blocking activation of headless Spectacle service in memory
-    auto msg = QDBusMessage::createMethodCall("org.kde.Spectacle", "/", "org.freedesktop.DBus.Peer", "Ping");
-    QDBusConnection::sessionBus().send(msg);
+    // Intentionally empty. This used to Ping org.kde.Spectacle to pre-spawn the
+    // headless Spectacle service, but that shim is DBusActivatable, so the Ping
+    // started a real `spectacle --dbus` process. Every later Spectacle call was
+    // then routed to that live instance, which ignores -o and instead performs
+    // its default action (full-screen screenshot into the clipboard). Since the
+    // KWin fast path handles virtually all captures, paying that risk to save a
+    // few ms on a rare fallback is not worth it.
 }
 
 bool CaptureManager::captureDesktop(
@@ -69,7 +74,6 @@ bool CaptureManager::captureDesktop(
     }
 
     // Fallback: spawn Spectacle (slower: process startup + PNG round-trip).
-    warmUp();
     bool ok = captureViaSpectacle(outPixmap, outImage);
     if (!ok || outPixmap.isNull()) {
         return false;
@@ -178,9 +182,21 @@ bool CaptureManager::captureViaKWinArea(const QRect& logicalRegion, QImage& outI
         return false;
     }
 
+    // NOTE: use a unix stream socket pair instead of ::pipe() on purpose.
+    // A pipe has a *fixed* capacity (65536 bytes by default) and is only
+    // resizable via fcntl(F_SETPIPE_SZ), which requires CAP_SYS_RESOURCE or
+    // stays under fs.pipe-user-pages-soft. On systems where that sysctl is
+    // exhausted (many long-lived pipe users), the kernel hands out the minimum
+    // 8192-byte pipe and F_SETPIPE_SZ fails with EPERM. KWin then writes the
+    // raw image into that tiny buffer, the writer cannot make progress on the
+    // final partial block, and the transfer is truncated by a few KB (the
+    // remainder of the last 8 KiB page chunk) while poll() reports POLLHUP.
+    // A socket pair instead has no fixed capacity: data queues in the socket
+    // receive buffer (auto-tuned, hundreds of KB) so the writer never blocks
+    // on a full 8 KiB ring and the full frame arrives intact.
     int pipeFds[2] = {-1, -1};
-    if (::pipe(pipeFds) != 0) {
-        reportFailure(QStringLiteral("无法创建 KWin 图像管道：%1").arg(QString::fromLocal8Bit(strerror(errno))));
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pipeFds) != 0) {
+        reportFailure(QStringLiteral("无法创建 KWin 图像通道：%1").arg(QString::fromLocal8Bit(strerror(errno))));
         return false;
     }
 
@@ -258,7 +274,7 @@ bool CaptureManager::captureViaKWinArea(const QRect& logicalRegion, QImage& outI
     readTimer.start();
     while (static_cast<quint64>(raw.size()) < dataSize) {
         pollfd pollFd{pipeFds[0], POLLIN | POLLHUP, 0};
-        const int remainingMs = std::max(1, 5000 - static_cast<int>(readTimer.elapsed()));
+        const int remainingMs = std::max(1, 15000 - static_cast<int>(readTimer.elapsed()));
         const int ready = ::poll(&pollFd, 1, remainingMs);
         if (ready < 0 && errno == EINTR) continue;
         if (ready <= 0 || (pollFd.revents & (POLLERR | POLLNVAL))) {
@@ -274,7 +290,7 @@ bool CaptureManager::captureViaKWinArea(const QRect& logicalRegion, QImage& outI
         const ssize_t count = ::read(pipeFds[0], raw.data() + oldSize, static_cast<size_t>(chunkSize));
         if (count <= 0) {
             raw.resize(oldSize);
-            reportFailure(QStringLiteral("KWin 图像管道提前关闭：只收到 %1 / %2 字节")
+            reportFailure(QStringLiteral("KWin 图像通道提前关闭：只收到 %1 / %2 字节")
                               .arg(raw.size()).arg(dataSize));
             closeReader();
             return false;
@@ -311,8 +327,13 @@ bool CaptureManager::captureViaSpectacleImage(QImage& outImage) {
     QString tmpPath = QString("/dev/shm/4yshot_cap_%1.png").arg(QDateTime::currentMSecsSinceEpoch());
 
     QProcess process;
-    // -b: background mode, -n: non-interactive (no notification), -o: output file
-    process.start("spectacle", {"-b", "-n", "-o", tmpPath});
+    // -b: background mode, -n: no notification, -o: output file.
+    // -i (new instance) is essential: without it the request is forwarded to an
+    // already-running Spectacle (e.g. the --dbus service that warmUp() brings up
+    // because org.kde.spectacle.desktop is DBusActivatable). A forwarded request
+    // ignores -o and makes Spectacle run its own default action instead, i.e. a
+    // full-screen screenshot dropped into the clipboard.
+    process.start("spectacle", {"-b", "-n", "-i", "-o", tmpPath});
     if (!process.waitForStarted(1000)) {
         qWarning() << "Failed to start spectacle";
         return false;
