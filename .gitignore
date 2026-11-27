@@ -5,6 +5,7 @@
 
 # Build artifacts
 /build/
+/build-fix/
 *.o
 *.deb
 

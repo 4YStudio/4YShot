@@ -228,30 +228,53 @@ QList<QRect> OcrTextModel::highlightRects() const {
 
     // Merge horizontally-adjacent selected words of one line into a run and
     // emit one band rect per run.
-    auto emitRuns = [&](const std::vector<int>& lineWords, int bandTop, int bandHeight, int gap) {
+    //
+    // The vertical extent is derived from the selected words themselves and
+    // only widened by the line rect when that rect is credible. Deriving it
+    // from the line rect alone (the previous behaviour) turned the band into a
+    // hairline whenever the OCR backend reported a degenerate line box — the
+    // Tesseract fallback does this routinely, e.g. QRect(47,83 251x4) for a
+    // whole row of code. The band must always cover the glyphs.
+    auto emitRuns = [&](const std::vector<int>& lineWords, const QRect& lineRect, int gap) {
         if (lineWords.empty()) return;
         int runLeft = m_words[static_cast<size_t>(lineWords[0])].logicalRect.left();
         int runRight = m_words[static_cast<size_t>(lineWords[0])].logicalRect.right();
+        int runTop = m_words[static_cast<size_t>(lineWords[0])].logicalRect.top();
+        int runBottom = m_words[static_cast<size_t>(lineWords[0])].logicalRect.bottom();
         auto appendRun = [&]() {
-            rects.append(QRect(runLeft - kBandPadLeft, bandTop - kBandPadTop,
+            int top = runTop;
+            int bottom = runBottom;
+            if (lineRect.isValid()) {
+                const int wordsH = bottom - top + 1;
+                // Trust the line box only when it is comparable to the glyph
+                // height; otherwise it would shrink the band below the text.
+                if (lineRect.height() * 2 >= wordsH) {
+                    top = std::min(top, lineRect.top());
+                    bottom = std::max(bottom, lineRect.bottom());
+                }
+            }
+            rects.append(QRect(runLeft - kBandPadLeft, top - kBandPadTop,
                                (runRight - runLeft) + kBandPadRight,
-                               bandHeight + kBandPadBottom));
+                               (bottom - top) + 1 + kBandPadTop + kBandPadBottom));
         };
         for (size_t i = 1; i < lineWords.size(); ++i) {
             const auto& w = m_words[static_cast<size_t>(lineWords[i])];
             if (w.logicalRect.left() <= runRight + gap) {
                 runRight = std::max(runRight, w.logicalRect.right());
+                runTop = std::min(runTop, w.logicalRect.top());
+                runBottom = std::max(runBottom, w.logicalRect.bottom());
             } else {
                 appendRun();
                 runLeft = w.logicalRect.left();
                 runRight = w.logicalRect.right();
+                runTop = w.logicalRect.top();
+                runBottom = w.logicalRect.bottom();
             }
         }
         appendRun();
     };
 
     if (!m_lines.empty()) {
-        // Band height from the line rect keeps multi-size lines clean.
         for (const auto& line : m_lines) {
             std::vector<int> lineWords;
             for (int wIdx : line.wordIndices) {
@@ -263,7 +286,7 @@ QList<QRect> OcrTextModel::highlightRects() const {
                        m_words[static_cast<size_t>(b)].logicalRect.left();
             });
             const int gap = std::max(kRunGapMin, line.logicalRect.height());
-            emitRuns(lineWords, line.logicalRect.top(), line.logicalRect.height(), gap);
+            emitRuns(lineWords, line.logicalRect, gap);
         }
     } else {
         // No line data: group by word lineNum, band height from word union.
@@ -319,14 +342,20 @@ QRect OcrTextModel::selectedBoundingRect() const {
 
 QString OcrTextModel::selectedText() const {
     if (m_selectedIndices.empty()) return QString();
+    // Prefer lineIndex (unique per visual row) over lineNum: some backends
+    // report the same lineNum for several visual rows, which would glue them
+    // together without a separator.
+    auto rowId = [](const OcrWordItem& w) {
+        return w.lineIndex >= 0 ? w.lineIndex : 1000000 + w.lineNum;
+    };
     QString text;
-    int prevLine = -1;
+    int prevRow = -1;
     for (int idx : m_selectedIndices) {
         if (idx < 0 || idx >= static_cast<int>(m_words.size())) continue;
         const auto& w = m_words[static_cast<size_t>(idx)];
-        if (prevLine != -1 && w.lineNum != prevLine) {
+        if (prevRow != -1 && rowId(w) != prevRow) {
             text += QLatin1Char('\n');
-        } else if (prevLine != -1 && !text.isEmpty() && !text.endsWith(QLatin1Char('\n')) &&
+        } else if (prevRow != -1 && !text.isEmpty() && !text.endsWith(QLatin1Char('\n')) &&
                    !text.endsWith(QLatin1Char(' '))) {
             const bool isAsciiA = text.back().toLatin1() > 0 && !text.back().isSpace();
             const bool isAsciiB = !w.text.isEmpty() && w.text.front().toLatin1() > 0;
@@ -335,7 +364,7 @@ QString OcrTextModel::selectedText() const {
             }
         }
         text += w.text;
-        prevLine = w.lineNum;
+        prevRow = rowId(w);
     }
     return text;
 }

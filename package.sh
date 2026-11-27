@@ -104,7 +104,6 @@ case "$ACTION" in
         configure
         build
         package
-        local deb
         deb="$(find "$BUILD_DIR" -maxdepth 1 -name '4yshot_*.deb' -printf '%T@ %p\n' | sort -nr | head -1 | cut -d' ' -f2-)"
         [[ -n "$deb" ]] || die "未找到生成的 DEB 包"
         info "用 apt 安装 $deb ..."

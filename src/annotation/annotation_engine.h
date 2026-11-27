@@ -56,6 +56,9 @@ public:
 
     void addItem(std::shared_ptr<AnnotationItem> item);
     void removeItem(std::shared_ptr<AnnotationItem> item);
+    // Call after mutating an item in place (move / resize / restyle) so the
+    // overlay repaints.
+    void notifyItemChanged();
     void undo();
     void redo();
     void clear();

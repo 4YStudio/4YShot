@@ -5,7 +5,9 @@
 #include <QtConcurrent>
 #include <QFutureWatcher>
 #include <QFile>
+#include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace fouryshot::core {
 
@@ -163,7 +165,6 @@ void runTesseract(const QImage& img, qreal dpr, OcrResult& result) {
         return;
     }
 
-    int currentLineIdx = -1;
     for (int i = 1; i < lines.size(); ++i) {
         const QByteArray& line = lines[i].trimmed();
         if (line.isEmpty()) continue;
@@ -172,6 +173,8 @@ void runTesseract(const QImage& img, qreal dpr, OcrResult& result) {
         if (parts.size() < 12) continue;
 
         int level = parts[0].toInt();
+        if (level != 5) continue; // only word rows; line boxes are rebuilt below
+
         int blockNum = parts[2].toInt();
         int parNum = parts[3].toInt();
         int lineNum = parts[4].toInt();
@@ -186,65 +189,85 @@ void runTesseract(const QImage& img, qreal dpr, OcrResult& result) {
         int y2 = std::round((top + height) / dpr);
         QRect logRect(x1, y1, std::max(1, x2 - x1), std::max(1, y2 - y1));
 
-        if (level == 4) {
-            OcrLineItem lineItem;
-            lineItem.blockNum = blockNum;
-            lineItem.parNum = parNum;
-            lineItem.lineNum = lineNum;
-            lineItem.logicalRect = logRect;
-            result.lines.push_back(lineItem);
-            currentLineIdx = static_cast<int>(result.lines.size()) - 1;
-        } else if (level == 5) {
-            QString text = QString::fromUtf8(parts[11]).trimmed();
-            if (text.isEmpty()) continue;
+        QString text = QString::fromUtf8(parts[11]).trimmed();
+        if (text.isEmpty()) continue;
 
-            float conf = parts[10].toFloat();
-            int wordNum = parts[5].toInt();
+        float conf = parts[10].toFloat();
+        int wordNum = parts[5].toInt();
 
-            // Skip noise artifacts (e.g. 2px high artifacts, ultra-low confidence junk)
-            if (logRect.height() < 5) continue;
-            if (conf < 12.0f && text.length() <= 2) continue;
+        // Skip noise artifacts (e.g. 2px high artifacts, ultra-low confidence junk)
+        if (logRect.height() < 5) continue;
+        if (conf < 12.0f && text.length() <= 2) continue;
 
-            if (currentLineIdx == -1 ||
-                result.lines[currentLineIdx].lineNum != lineNum ||
-                result.lines[currentLineIdx].parNum != parNum ||
-                result.lines[currentLineIdx].blockNum != blockNum) {
-                OcrLineItem lineItem;
-                lineItem.blockNum = blockNum;
-                lineItem.parNum = parNum;
-                lineItem.lineNum = lineNum;
-                lineItem.logicalRect = logRect;
-                result.lines.push_back(lineItem);
-                currentLineIdx = static_cast<int>(result.lines.size()) - 1;
-            } else {
-                // Maintain stable vertical top and height from the line-level entry, only expand horizontal span
-                int lTop = result.lines[currentLineIdx].logicalRect.top();
-                int lBottom = result.lines[currentLineIdx].logicalRect.bottom();
-                int lLeft = std::min(result.lines[currentLineIdx].logicalRect.left(), logRect.left());
-                int lRight = std::max(result.lines[currentLineIdx].logicalRect.right(), logRect.right());
-                result.lines[currentLineIdx].logicalRect = QRect(lLeft, lTop, std::max(1, lRight - lLeft), std::max(1, lBottom - lTop));
-            }
+        OcrWordItem word;
+        word.logicalRect = logRect;
+        word.text = text;
+        word.confidence = conf;
+        word.blockNum = blockNum;
+        word.parNum = parNum;
+        word.lineNum = lineNum;
+        word.wordNum = wordNum;
+        word.lineIndex = -1; // assigned by the normalization pass below
 
-            OcrWordItem word;
-            word.logicalRect = logRect;
-            word.text = text;
-            word.confidence = conf;
-            word.blockNum = blockNum;
-            word.parNum = parNum;
-            word.lineNum = lineNum;
-            word.wordNum = wordNum;
-            word.lineIndex = currentLineIdx;
-
-            int wordIdx = static_cast<int>(result.words.size());
-            result.words.push_back(word);
-            result.lines[currentLineIdx].wordIndices.push_back(wordIdx);
-        }
+        result.words.push_back(word);
     }
 
-    // Build full text
+    // Normalize line boxes.
+    //
+    // Tesseract's own level-4 line boxes are frequently tighter than the
+    // glyphs they contain — routinely only a few pixels tall, e.g.
+    // QRect(47,83 251x4) for a whole row of code. The previous code pinned the
+    // band's vertical extent to that box and only grew it horizontally, so the
+    // selection highlight collapsed into a hairline that did not cover the
+    // text. Rebuild every line box as the union of its words instead: the band
+    // then always encloses the glyphs, whatever the backend reports.
+    {
+        std::vector<OcrLineItem> normalized;
+        int prevBlock = std::numeric_limits<int>::min();
+        int prevPar = std::numeric_limits<int>::min();
+        int prevLine = std::numeric_limits<int>::min();
+        int prevCenterY = 0;
+        int prevWordH = 1;
+        for (size_t i = 0; i < result.words.size(); ++i) {
+            OcrWordItem& w = result.words[i];
+            // Same reported line AND actually on the same visual row. Tesseract
+            // sometimes reports one line number (and wildly overlapping boxes)
+            // for several visual rows, which would otherwise glue distant rows
+            // into one tall band.
+            bool sameLine = !normalized.empty() && w.blockNum == prevBlock &&
+                            w.parNum == prevPar && w.lineNum == prevLine;
+            if (sameLine) {
+                const int hRef = std::max(1, std::max(prevWordH, w.logicalRect.height()));
+                if (std::abs(w.logicalRect.center().y() - prevCenterY) * 10 > hRef * 6) {
+                    sameLine = false;
+                }
+            }
+            if (!sameLine) {
+                OcrLineItem lineItem;
+                lineItem.blockNum = w.blockNum;
+                lineItem.parNum = w.parNum;
+                lineItem.lineNum = w.lineNum;
+                lineItem.logicalRect = w.logicalRect;
+                normalized.push_back(lineItem);
+                prevBlock = w.blockNum;
+                prevPar = w.parNum;
+                prevLine = w.lineNum;
+            }
+            OcrLineItem& lineItem = normalized.back();
+            lineItem.logicalRect = lineItem.logicalRect.united(w.logicalRect);
+            lineItem.wordIndices.push_back(static_cast<int>(i));
+            w.lineIndex = static_cast<int>(normalized.size()) - 1;
+            prevCenterY = w.logicalRect.center().y();
+            prevWordH = w.logicalRect.height();
+        }
+        result.lines = std::move(normalized);
+    }
+
+    // Build full text (grouped by normalized line, so rows that share a
+    // Tesseract line number still get a newline between them).
     int lastLine = -1;
     for (const auto& w : result.words) {
-        if (lastLine != -1 && w.lineNum != lastLine) {
+        if (lastLine != -1 && w.lineIndex != lastLine) {
             result.fullText += "\n";
         } else if (lastLine != -1 && !result.fullText.isEmpty() && !result.fullText.endsWith("\n") && !result.fullText.endsWith(" ")) {
             bool isAsciiA = result.fullText.back().toLatin1() > 0 && !result.fullText.back().isSpace();
@@ -254,7 +277,7 @@ void runTesseract(const QImage& img, qreal dpr, OcrResult& result) {
             }
         }
         result.fullText += w.text;
-        lastLine = w.lineNum;
+        lastLine = w.lineIndex;
     }
 
     result.success = !result.words.empty();

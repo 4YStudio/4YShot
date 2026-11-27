@@ -27,6 +27,46 @@ static bool ocrOverlayDbg()
 
 namespace fouryshot::ui {
 
+namespace {
+
+QRect annotationHandleRect(const QRect& frame, HandlePosition pos, int size = 8)
+{
+    if (pos == HandlePosition::None) return QRect();
+    const int half = size / 2;
+    QPoint center = frame.center();
+    switch (pos) {
+    case HandlePosition::TopLeft:     center = frame.topLeft(); break;
+    case HandlePosition::Top:         center = QPoint(frame.center().x(), frame.top()); break;
+    case HandlePosition::TopRight:    center = frame.topRight(); break;
+    case HandlePosition::Right:       center = QPoint(frame.right(), frame.center().y()); break;
+    case HandlePosition::BottomRight: center = frame.bottomRight(); break;
+    case HandlePosition::Bottom:      center = QPoint(frame.center().x(), frame.bottom()); break;
+    case HandlePosition::BottomLeft:  center = frame.bottomLeft(); break;
+    case HandlePosition::Left:        center = QPoint(frame.left(), frame.center().y()); break;
+    case HandlePosition::None:        break;
+    }
+    return QRect(center.x() - half, center.y() - half, size, size);
+}
+
+QRect resizedAnnotationRect(const QRect& base, HandlePosition handle, const QPoint& pos)
+{
+    QRect r = base;
+    switch (handle) {
+    case HandlePosition::TopLeft:     r.setTopLeft(pos); break;
+    case HandlePosition::Top:         r.setTop(pos.y()); break;
+    case HandlePosition::TopRight:    r.setTopRight(pos); break;
+    case HandlePosition::Right:       r.setRight(pos.x()); break;
+    case HandlePosition::BottomRight: r.setBottomRight(pos); break;
+    case HandlePosition::Bottom:      r.setBottom(pos.y()); break;
+    case HandlePosition::BottomLeft:  r.setBottomLeft(pos); break;
+    case HandlePosition::Left:        r.setLeft(pos.x()); break;
+    case HandlePosition::None:        break;
+    }
+    return r.normalized();
+}
+
+} // namespace
+
 OverlayWidget::OverlayWidget(
     const platform::ScreenTarget& target,
     const QRect& desktopGeometry,
@@ -83,6 +123,7 @@ OverlayWidget::OverlayWidget(
     m_textEditor->setStyleSheet("background-color: #24242a; color: #ffffff; border: 2px solid #1677ff; border-radius: 4px; padding: 4px 8px; font-size: 16px; font-weight: bold;");
     m_textEditor->setPlaceholderText("输入文本，按回车提交...");
     m_textEditor->hide();
+    m_textEditor->installEventFilter(this);
     connect(m_textEditor, &QLineEdit::returnPressed, this, &OverlayWidget::onCommitText);
 
     // OCR Service & Toast Timer
@@ -106,6 +147,13 @@ OverlayWidget::OverlayWidget(
         if (m_toolbar) {
             m_toolbar->setCanUndo(m_annotationEngine->canUndo());
             m_toolbar->setCanRedo(m_annotationEngine->canRedo());
+        }
+        // Undo / redo / delete may drop the selected item from the engine.
+        if (m_selectedAnnotation) {
+            const auto& items = m_annotationEngine->items();
+            if (std::find(items.begin(), items.end(), m_selectedAnnotation) == items.end()) {
+                clearAnnotationSelection();
+            }
         }
         update();
     });
@@ -305,8 +353,12 @@ QList<QRect> OverlayWidget::getContinuousHighlightRects() const {
         r.translate(localSel.topLeft());
     }
     if (ocrOverlayDbg()) {
-        for (const auto& r : rects)
-            qWarning() << "[OvRibbon] rect" << r << "localSel" << localSel;
+        qWarning() << "[OvRibbon] n" << rects.size() << "localSel" << localSel
+                   << "targetDpr" << m_target.dpr << "selGlobal" << m_selectionModel->rect()
+                   << "overlaySize" << size();
+        const auto modelRects = m_ocrModel.highlightRects();
+        for (int i = 0; i < modelRects.size(); ++i)
+            qWarning() << "[OvRibbon] model" << modelRects[i] << "-> local" << rects[i];
     }
     return rects;
 }
@@ -425,6 +477,10 @@ void OverlayWidget::paintEvent(QPaintEvent* event) {
         if (m_previewItem) {
             m_previewItem->draw(painter);
         }
+
+        if (m_selectedAnnotation) {
+            drawAnnotationSelection(painter);
+        }
         painter.restore();
     }
 
@@ -506,7 +562,11 @@ void OverlayWidget::mousePressEvent(QMouseEvent* event) {
         return;
     }
     if (m_textEditor && m_textEditor->isVisible()) {
+        // The click that dismisses the editor only commits. Consume it so it
+        // cannot also start a new selection / drag an annotation underneath.
         onCommitText();
+        event->accept();
+        return;
     }
 
     if (event->button() == Qt::LeftButton) {
@@ -535,6 +595,29 @@ void OverlayWidget::mousePressEvent(QMouseEvent* event) {
 
         // 3. Pointer mode (tool == None)
         if (tool == annotation::ToolType::None) {
+            // Annotations are drawn on top of the screenshot, so they get the
+            // first shot at the click: select for moving, or grab a resize handle.
+            if (m_selectedAnnotation) {
+                HandlePosition annotationHandle = annotationHandleAt(globalPos);
+                if (annotationHandle != HandlePosition::None) {
+                    beginAnnotationResize(annotationHandle);
+                    return;
+                }
+            }
+            if (m_selectionModel->hasSelection()
+                && m_selectionModel->rect().contains(globalPos)) {
+                if (auto hitItem = annotationItemAt(globalPos)) {
+                    selectAnnotation(hitItem);
+                    m_annotationDragging = true;
+                    m_annotationDragLastPos = globalPos;
+                    update();
+                    return;
+                }
+            }
+            if (m_selectedAnnotation) {
+                clearAnnotationSelection();
+            }
+
             // Check if user clicked an OCR text word
             int hitWord = findOcrWordAt(event->pos());
             if (ocrOverlayDbg())
@@ -616,24 +699,10 @@ void OverlayWidget::mousePressEvent(QMouseEvent* event) {
                 break;
             }
             case annotation::ToolType::Text: {
-                m_textEditorPos = globalPos;
-                QPoint localPt = event->pos();
-                m_textEditor->move(localPt.x(), localPt.y() - 15);
-                m_textEditor->resize(200, 36);
-
-                QFont f = m_textEditor->font();
-                if (!m_annotationEngine->currentFontFamily().isEmpty()) {
-                    f.setFamily(m_annotationEngine->currentFontFamily());
-                }
-                f.setPointSize(m_annotationEngine->currentFontSize());
-                m_textEditor->setFont(f);
-                m_textEditor->setStyleSheet(QString(
-                    "background-color: #24242a; color: %1; border: 2px solid #1677ff; border-radius: 4px; padding: 4px 8px; font-size: %2pt; font-weight: bold;"
-                ).arg(col.name()).arg(m_annotationEngine->currentFontSize()));
-
-                m_textEditor->clear();
-                m_textEditor->show();
-                m_textEditor->setFocus();
+                showTextEditorAt(globalPos, QString(),
+                                 m_annotationEngine->currentFontFamily(),
+                                 m_annotationEngine->currentFontSize(), col);
+                m_editingTextItem.reset();
                 break;
             }
             case annotation::ToolType::Mosaic: {
@@ -660,7 +729,10 @@ void OverlayWidget::mousePressEvent(QMouseEvent* event) {
             m_annotationEngine->setTool(annotation::ToolType::None);
             m_toolbar->setSelectedTool(annotation::ToolType::None);
             m_previewItem = nullptr;
+            clearAnnotationSelection();
             update();
+        } else if (m_selectedAnnotation) {
+            clearAnnotationSelection();
         } else if (m_ocrModel.hasSelection()) {
             m_ocrModel.clearSelection();
             m_textSelectAnchorIndex = -1;
@@ -734,6 +806,16 @@ void OverlayWidget::mouseMoveEvent(QMouseEvent* event) {
         else if (handle == HandlePosition::Left) r.setLeft(r.left() + delta.x());
 
         m_selectionModel->setRect(r.normalized());
+        return;
+    }
+
+    // 2.5 Annotation item move / resize in progress
+    if (m_annotationResizing) {
+        updateAnnotationResize(globalPos);
+        return;
+    }
+    if (m_annotationDragging) {
+        moveSelectedAnnotation(globalPos);
         return;
     }
 
@@ -814,6 +896,42 @@ void OverlayWidget::mouseMoveEvent(QMouseEvent* event) {
         // Inside selection box
         if (m_selectionModel->rect().contains(globalPos)) {
             if (tool == annotation::ToolType::None) {
+                // Selected annotation: resize handles take priority, then the item itself.
+                if (m_selectedAnnotation) {
+                    HandlePosition annotationHandle = annotationHandleAt(globalPos);
+                    if (annotationHandle != HandlePosition::None) {
+                        switch (annotationHandle) {
+                        case HandlePosition::TopLeft:
+                        case HandlePosition::BottomRight:
+                            setCursor(Qt::SizeFDiagCursor);
+                            break;
+                        case HandlePosition::TopRight:
+                        case HandlePosition::BottomLeft:
+                            setCursor(Qt::SizeBDiagCursor);
+                            break;
+                        case HandlePosition::Top:
+                        case HandlePosition::Bottom:
+                            setCursor(Qt::SizeVerCursor);
+                            break;
+                        case HandlePosition::Left:
+                        case HandlePosition::Right:
+                            setCursor(Qt::SizeHorCursor);
+                            break;
+                        default:
+                            break;
+                        }
+                        return;
+                    }
+                }
+                if (annotationItemAt(globalPos)) {
+                    if (m_ocrModel.hoveredIndex() != -1) {
+                        m_ocrModel.setHoveredIndex(-1);
+                        update();
+                    }
+                    setCursor(Qt::SizeAllCursor);
+                    return;
+                }
+
                 int hitWord = findOcrWordAt(localPos);
                 if (ocrOverlayDbg()) {
                     static QPoint lastLoggedHoverPos{-9999, -9999};
@@ -928,6 +1046,14 @@ void OverlayWidget::mouseReleaseEvent(QMouseEvent* event) {
             return;
         }
 
+        if (m_annotationDragging || m_annotationResizing) {
+            m_annotationDragging = false;
+            m_annotationResizing = false;
+            m_annotationResizeHandle = HandlePosition::None;
+            update();
+            return;
+        }
+
         auto state = m_selectionModel->state();
         if (state == SelectionState::Selecting) {
             // 单击（未拖动）且悬停候选有效 → 确认智能选区
@@ -964,6 +1090,16 @@ void OverlayWidget::mouseDoubleClickEvent(QMouseEvent* event) {
         return;
     }
     if (event->button() == Qt::LeftButton && m_annotationEngine->currentTool() == annotation::ToolType::None) {
+        const QPoint globalPos = event->globalPosition().toPoint();
+        if (m_selectionModel->hasSelection() && m_selectionModel->rect().contains(globalPos)) {
+            if (auto textItem = std::dynamic_pointer_cast<annotation::TextItem>(annotationItemAt(globalPos))) {
+                m_annotationDragging = false;
+                selectAnnotation(textItem);
+                openTextEditorForItem(textItem);
+                event->accept();
+                return;
+            }
+        }
         int hitWord = findOcrWordAt(event->pos());
         if (hitWord != -1) {
             // Select whole line of text on double click
@@ -979,18 +1115,442 @@ void OverlayWidget::mouseDoubleClickEvent(QMouseEvent* event) {
 }
 
 void OverlayWidget::onCommitText() {
-    if (m_textEditor && m_textEditor->isVisible()) {
-        QString txt = m_textEditor->text().trimmed();
-        if (!txt.isEmpty()) {
-            QColor col = m_annotationEngine->currentColor();
-            int sz = m_annotationEngine->currentFontSize();
-            QString fam = m_annotationEngine->currentFontFamily();
-            auto item = std::make_shared<annotation::TextItem>(m_textEditorPos, txt, col, sz, fam);
-            m_annotationEngine->addItem(item);
+    commitTextEditor(true);
+}
+
+void OverlayWidget::commitTextEditor(bool autoSelectNew) {
+    if (!m_textEditor || !m_textEditor->isVisible()) return;
+
+    const QString text = m_textEditor->text().trimmed();
+    m_textEditor->hide();
+
+    if (m_editingTextItem) {
+        auto item = m_editingTextItem;
+        m_editingTextItem.reset();
+        if (text.isEmpty()) {
+            m_annotationEngine->removeItem(item);
+        } else {
+            item->text = text;
+            item->pos = m_textEditorPos;
+            m_annotationEngine->notifyItemChanged();
         }
-        m_textEditor->hide();
-        update();
+    } else if (!text.isEmpty()) {
+        auto item = std::make_shared<annotation::TextItem>(
+            m_textEditorPos, text,
+            m_annotationEngine->currentColor(),
+            m_annotationEngine->currentFontSize(),
+            m_annotationEngine->currentFontFamily());
+        m_annotationEngine->addItem(item);
+        showToast(QStringLiteral("文本已添加：拖动可移动，双击可编辑"));
+
+        if (autoSelectNew) {
+            // Drop back to pointer mode and select the new text, so it can be
+            // moved / restyled immediately after committing.
+            m_toolbar->setSelectedTool(annotation::ToolType::None);
+            m_annotationEngine->setTool(annotation::ToolType::None);
+            selectAnnotation(item);
+        }
     }
+
+    setFocus(Qt::OtherFocusReason);
+    update();
+}
+
+void OverlayWidget::showTextEditorAt(const QPoint& globalPos, const QString& text,
+                                     const QString& family, int fontSize, const QColor& color)
+{
+    if (!m_textEditor) return;
+    m_textEditorPos = globalPos;
+
+    const int paintSize = std::clamp(fontSize, 8, 200);
+    QFont font = m_textEditor->font();
+    if (!family.isEmpty()) font.setFamily(family);
+    font.setPixelSize(paintSize);
+    font.setBold(true);
+    m_textEditor->setFont(font);
+    m_textEditor->setStyleSheet(QString(
+        "background-color: #24242a; color: %1; border: 2px solid #1677ff; border-radius: 4px; padding: 4px 8px; font-size: %2px; font-weight: bold;"
+    ).arg(color.name()).arg(paintSize));
+
+    QFontMetrics fm(font);
+    const int maxWidth = std::max(160, width() - 16);
+    const int wantedWidth = text.isEmpty() ? 240 : fm.horizontalAdvance(text) + 40;
+    const int w = std::clamp(wantedWidth, std::min(220, maxWidth), maxWidth);
+    const int h = std::clamp(paintSize + 22, 34, 140);
+
+    QPoint local = globalPos - m_target.logicalGeometry.topLeft();
+    const int x = std::clamp(local.x() - 8, 0, std::max(0, width() - w));
+    const int y = std::clamp(local.y() - 6, 0, std::max(0, height() - h));
+    m_textEditor->setGeometry(x, y, w, h);
+    m_textEditor->setText(text);
+    m_textEditor->setCursorPosition(m_textEditor->text().size());
+    m_textEditor->show();
+    m_textEditor->raise();
+    m_textEditor->setFocus();
+}
+
+void OverlayWidget::openTextEditorForItem(const std::shared_ptr<annotation::TextItem>& item)
+{
+    if (!item) return;
+    m_editingTextItem = item;
+    showTextEditorAt(item->pos, item->text, item->fontFamily, item->fontSize, item->color);
+    m_textEditor->selectAll();
+}
+
+void OverlayWidget::cancelTextEditor()
+{
+    if (!m_textEditor) return;
+    m_textEditor->hide();
+    m_textEditor->clear();
+    m_editingTextItem.reset();
+    setFocus(Qt::OtherFocusReason);
+    update();
+}
+
+bool OverlayWidget::eventFilter(QObject* watched, QEvent* event)
+{
+    // A QLineEdit ignores Return so the default button can handle it; the event
+    // would then bubble up to OverlayWidget::keyPressEvent and close the
+    // overlay via the copy shortcut. Consume it here and commit instead.
+    if (watched == m_textEditor && event->type() == QEvent::KeyPress) {
+        auto* keyEvent = static_cast<QKeyEvent*>(event);
+        if (keyEvent->key() == Qt::Key_Return || keyEvent->key() == Qt::Key_Enter) {
+            onCommitText();
+            return true;
+        }
+        if (keyEvent->key() == Qt::Key_Escape) {
+            cancelTextEditor();
+            return true;
+        }
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+std::shared_ptr<annotation::AnnotationItem> OverlayWidget::annotationItemAt(const QPoint& globalPos) const
+{
+    const auto& items = m_annotationEngine->items();
+    for (auto it = items.rbegin(); it != items.rend(); ++it) {
+        if (*it && (*it)->contains(globalPos)) {
+            return *it;
+        }
+    }
+    return nullptr;
+}
+
+void OverlayWidget::selectAnnotation(const std::shared_ptr<annotation::AnnotationItem>& item)
+{
+    if (!item) return;
+    if (m_selectedAnnotation != item) {
+        if (m_selectedAnnotation) m_selectedAnnotation->isSelected = false;
+        m_selectedAnnotation = item;
+        item->isSelected = true;
+    }
+    m_ocrModel.setHoveredIndex(-1);
+    syncToolbarToSelection();
+    update();
+}
+
+void OverlayWidget::clearAnnotationSelection()
+{
+    if (m_textEditor && m_textEditor->isVisible()) {
+        cancelTextEditor();
+    }
+    if (m_selectedAnnotation) {
+        m_selectedAnnotation->isSelected = false;
+        m_selectedAnnotation.reset();
+    }
+    m_annotationDragging = false;
+    m_annotationResizing = false;
+    m_annotationResizeHandle = HandlePosition::None;
+    if (m_toolbar) m_toolbar->hideItemProperties();
+    update();
+}
+
+void OverlayWidget::deleteSelectedAnnotation()
+{
+    if (!m_selectedAnnotation) return;
+    if (m_editingTextItem == m_selectedAnnotation) cancelTextEditor();
+    auto item = m_selectedAnnotation;
+    m_annotationEngine->removeItem(item);
+    clearAnnotationSelection();
+    update();
+}
+
+QRect OverlayWidget::annotationFrameRect() const
+{
+    auto item = m_selectedAnnotation;
+    if (!item) return QRect();
+    if (auto rectItem = std::dynamic_pointer_cast<annotation::RectItem>(item)) return rectItem->rect.normalized();
+    if (auto ellipse = std::dynamic_pointer_cast<annotation::EllipseItem>(item)) return ellipse->rect.normalized();
+    if (auto filter = std::dynamic_pointer_cast<annotation::FilterItem>(item)) return filter->rect.normalized();
+    if (auto line = std::dynamic_pointer_cast<annotation::LineItem>(item)) return QRect(line->start, line->end).normalized();
+    if (auto arrow = std::dynamic_pointer_cast<annotation::ArrowItem>(item)) return QRect(arrow->start, arrow->end).normalized();
+    if (auto step = std::dynamic_pointer_cast<annotation::StepNumberItem>(item))
+        return QRect(step->center.x() - step->size / 2, step->center.y() - step->size / 2, step->size, step->size);
+    if (auto text = std::dynamic_pointer_cast<annotation::TextItem>(item)) return text->backgroundRect();
+    if (auto path = std::dynamic_pointer_cast<annotation::PathItem>(item)) {
+        if (path->points.isEmpty()) return QRect();
+        int minX = path->points.first().x(), maxX = minX;
+        int minY = path->points.first().y(), maxY = minY;
+        for (const QPoint& p : path->points) {
+            minX = std::min(minX, p.x());
+            maxX = std::max(maxX, p.x());
+            minY = std::min(minY, p.y());
+            maxY = std::max(maxY, p.y());
+        }
+        return QRect(minX, minY, std::max(1, maxX - minX), std::max(1, maxY - minY));
+    }
+    return item->boundingRect();
+}
+
+QList<QPair<HandlePosition, QRect>> OverlayWidget::annotationHandleRects() const
+{
+    QList<QPair<HandlePosition, QRect>> handles;
+    auto item = m_selectedAnnotation;
+    if (!item) return handles;
+    const QRect frame = annotationFrameRect();
+
+    if (std::dynamic_pointer_cast<annotation::RectItem>(item)
+        || std::dynamic_pointer_cast<annotation::EllipseItem>(item)
+        || std::dynamic_pointer_cast<annotation::FilterItem>(item)
+        || std::dynamic_pointer_cast<annotation::PathItem>(item)) {
+        const HandlePosition positions[] = {
+            HandlePosition::TopLeft, HandlePosition::Top, HandlePosition::TopRight,
+            HandlePosition::Right, HandlePosition::BottomRight, HandlePosition::Bottom,
+            HandlePosition::BottomLeft, HandlePosition::Left
+        };
+        for (auto pos : positions) {
+            handles.append({pos, annotationHandleRect(frame, pos)});
+        }
+    } else if (auto line = std::dynamic_pointer_cast<annotation::LineItem>(item)) {
+        handles.append({HandlePosition::TopLeft, QRect(line->start - QPoint(4, 4), QSize(8, 8))});
+        handles.append({HandlePosition::BottomRight, QRect(line->end - QPoint(4, 4), QSize(8, 8))});
+    } else if (auto arrow = std::dynamic_pointer_cast<annotation::ArrowItem>(item)) {
+        handles.append({HandlePosition::TopLeft, QRect(arrow->start - QPoint(4, 4), QSize(8, 8))});
+        handles.append({HandlePosition::BottomRight, QRect(arrow->end - QPoint(4, 4), QSize(8, 8))});
+    } else if (std::dynamic_pointer_cast<annotation::StepNumberItem>(item)) {
+        handles.append({HandlePosition::BottomRight, annotationHandleRect(frame, HandlePosition::BottomRight)});
+    }
+    return handles;
+}
+
+HandlePosition OverlayWidget::annotationHandleAt(const QPoint& globalPos) const
+{
+    for (const auto& handle : annotationHandleRects()) {
+        if (handle.second.adjusted(-3, -3, 3, 3).contains(globalPos)) return handle.first;
+    }
+    return HandlePosition::None;
+}
+
+void OverlayWidget::beginAnnotationResize(HandlePosition handle)
+{
+    if (!m_selectedAnnotation) return;
+    m_annotationResizing = true;
+    m_annotationResizeHandle = handle;
+    m_annotationPreRect = annotationFrameRect();
+    m_annotationPrePoints.clear();
+    if (auto path = std::dynamic_pointer_cast<annotation::PathItem>(m_selectedAnnotation)) {
+        m_annotationPrePoints = path->points;
+    }
+    update();
+}
+
+void OverlayWidget::updateAnnotationResize(const QPoint& globalPos)
+{
+    auto item = m_selectedAnnotation;
+    if (!item) return;
+    bool changed = false;
+
+    if (auto rectItem = std::dynamic_pointer_cast<annotation::RectItem>(item)) {
+        const QRect rect = resizedAnnotationRect(m_annotationPreRect, m_annotationResizeHandle, globalPos);
+        if (rect != rectItem->rect.normalized()) {
+            rectItem->rect = rect;
+            changed = true;
+        }
+    } else if (auto ellipse = std::dynamic_pointer_cast<annotation::EllipseItem>(item)) {
+        const QRect rect = resizedAnnotationRect(m_annotationPreRect, m_annotationResizeHandle, globalPos);
+        if (rect != ellipse->rect.normalized()) {
+            ellipse->rect = rect;
+            changed = true;
+        }
+    } else if (auto filter = std::dynamic_pointer_cast<annotation::FilterItem>(item)) {
+        const QRect rect = resizedAnnotationRect(m_annotationPreRect, m_annotationResizeHandle, globalPos);
+        if (rect != filter->rect.normalized()) {
+            filter->rect = rect;
+            if (m_fullDesktopImage && !m_fullDesktopImage->isNull()) {
+                filter->applyFilter(*m_fullDesktopImage, m_target.dpr);
+            }
+            changed = true;
+        }
+    } else if (auto line = std::dynamic_pointer_cast<annotation::LineItem>(item)) {
+        if (m_annotationResizeHandle == HandlePosition::TopLeft) line->start = globalPos;
+        else line->end = globalPos;
+        changed = true;
+    } else if (auto arrow = std::dynamic_pointer_cast<annotation::ArrowItem>(item)) {
+        if (m_annotationResizeHandle == HandlePosition::TopLeft) arrow->start = globalPos;
+        else arrow->end = globalPos;
+        changed = true;
+    } else if (auto step = std::dynamic_pointer_cast<annotation::StepNumberItem>(item)) {
+        const QRect rect = resizedAnnotationRect(m_annotationPreRect, m_annotationResizeHandle, globalPos);
+        const int newSize = std::clamp(std::max(rect.width(), rect.height()), 16, 120);
+        if (newSize != step->size) {
+            step->size = newSize;
+            changed = true;
+        }
+    } else if (auto path = std::dynamic_pointer_cast<annotation::PathItem>(item)) {
+        if (m_annotationPreRect.width() > 0 && m_annotationPreRect.height() > 0
+            && !m_annotationPrePoints.isEmpty()) {
+            const QRect rect = resizedAnnotationRect(m_annotationPreRect, m_annotationResizeHandle, globalPos);
+            const qreal sx = qreal(rect.width()) / m_annotationPreRect.width();
+            const qreal sy = qreal(rect.height()) / m_annotationPreRect.height();
+            path->points.clear();
+            for (const QPoint& p : m_annotationPrePoints) {
+                path->points.append(QPoint(
+                    rect.left() + qRound((p.x() - m_annotationPreRect.left()) * sx),
+                    rect.top() + qRound((p.y() - m_annotationPreRect.top()) * sy)));
+            }
+            changed = true;
+        }
+    }
+
+    if (changed) m_annotationEngine->notifyItemChanged();
+}
+
+void OverlayWidget::moveSelectedAnnotation(const QPoint& globalPos)
+{
+    if (!m_selectedAnnotation) return;
+    const QPoint delta = globalPos - m_annotationDragLastPos;
+    if (delta.isNull()) return;
+    m_annotationDragLastPos = globalPos;
+    m_selectedAnnotation->translate(delta);
+    if (auto filter = std::dynamic_pointer_cast<annotation::FilterItem>(m_selectedAnnotation)) {
+        if (m_fullDesktopImage && !m_fullDesktopImage->isNull()) {
+            filter->applyFilter(*m_fullDesktopImage, m_target.dpr);
+        }
+    }
+    m_annotationEngine->notifyItemChanged();
+}
+
+void OverlayWidget::syncToolbarToSelection()
+{
+    auto item = m_selectedAnnotation;
+    if (!item) return;
+
+    m_annotationEngine->setColor(item->color);
+
+    QString family = m_annotationEngine->currentFontFamily();
+    int fontSize = m_annotationEngine->currentFontSize();
+    int strokeWidth = m_annotationEngine->currentStrokeWidth();
+    int stepSize = m_annotationEngine->currentStepSize();
+    bool isBlur = m_annotationEngine->isBlur();
+    int intensity = m_annotationEngine->currentFilterIntensity();
+
+    switch (item->type) {
+    case annotation::ItemType::Text:
+        if (auto text = std::dynamic_pointer_cast<annotation::TextItem>(item)) {
+            family = text->fontFamily;
+            fontSize = text->fontSize;
+            m_annotationEngine->setFontFamily(family);
+            m_annotationEngine->setFontSize(fontSize);
+        }
+        break;
+    case annotation::ItemType::Mosaic:
+    case annotation::ItemType::Blur:
+        if (auto filter = std::dynamic_pointer_cast<annotation::FilterItem>(item)) {
+            isBlur = filter->isBlur;
+            intensity = filter->intensity;
+            m_annotationEngine->setIsBlur(isBlur);
+            m_annotationEngine->setFilterIntensity(intensity);
+        }
+        break;
+    case annotation::ItemType::StepNumber:
+        if (auto step = std::dynamic_pointer_cast<annotation::StepNumberItem>(item)) {
+            stepSize = step->size;
+            m_annotationEngine->setStepSize(stepSize);
+        }
+        break;
+    default:
+        strokeWidth = item->strokeWidth;
+        m_annotationEngine->setStrokeWidth(strokeWidth);
+        break;
+    }
+
+    m_toolbar->showItemProperties(item->type, item->color, strokeWidth, family, fontSize,
+                                  isBlur, intensity, stepSize);
+}
+
+void OverlayWidget::applySelectionColor(const QColor& color)
+{
+    if (!m_selectedAnnotation) return;
+    m_selectedAnnotation->color = color;
+    m_annotationEngine->notifyItemChanged();
+}
+
+void OverlayWidget::applySelectionStrokeWidth(int width)
+{
+    if (!m_selectedAnnotation) return;
+    switch (m_selectedAnnotation->type) {
+    case annotation::ItemType::Rectangle:
+    case annotation::ItemType::Ellipse:
+    case annotation::ItemType::Line:
+    case annotation::ItemType::Arrow:
+    case annotation::ItemType::Pen:
+    case annotation::ItemType::Highlighter:
+        m_selectedAnnotation->strokeWidth = width;
+        m_annotationEngine->notifyItemChanged();
+        break;
+    default:
+        break;
+    }
+}
+
+void OverlayWidget::applySelectionFont(const QString& family, int size)
+{
+    auto text = std::dynamic_pointer_cast<annotation::TextItem>(m_selectedAnnotation);
+    if (!text) return;
+    text->fontFamily = family;
+    text->fontSize = size;
+    m_annotationEngine->notifyItemChanged();
+}
+
+void OverlayWidget::applySelectionFilter(bool isBlur, int intensity)
+{
+    auto filter = std::dynamic_pointer_cast<annotation::FilterItem>(m_selectedAnnotation);
+    if (!filter) return;
+    filter->isBlur = isBlur;
+    filter->intensity = intensity;
+    filter->type = isBlur ? annotation::ItemType::Blur : annotation::ItemType::Mosaic;
+    if (m_fullDesktopImage && !m_fullDesktopImage->isNull()) {
+        filter->applyFilter(*m_fullDesktopImage, m_target.dpr);
+    }
+    m_annotationEngine->notifyItemChanged();
+}
+
+void OverlayWidget::applySelectionStepSize(int size)
+{
+    auto step = std::dynamic_pointer_cast<annotation::StepNumberItem>(m_selectedAnnotation);
+    if (!step) return;
+    step->size = std::clamp(size, 16, 120);
+    m_annotationEngine->notifyItemChanged();
+}
+
+void OverlayWidget::drawAnnotationSelection(QPainter& painter) const
+{
+    if (!m_selectedAnnotation) return;
+    const QRect frame = annotationFrameRect();
+
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing, false);
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(QColor(22, 119, 255, 200), 1, Qt::DashLine));
+    painter.drawRect(frame.adjusted(-3, -3, 3, 3));
+
+    painter.setPen(QPen(QColor("#1677ff"), 1.5));
+    painter.setBrush(Qt::white);
+    for (const auto& handle : annotationHandleRects()) {
+        painter.drawRoundedRect(handle.second.adjusted(0, 0, -1, -1), 1.5, 1.5);
+    }
+    painter.restore();
 }
 
 void OverlayWidget::updateCursorIcon(const QPoint& pt) {
@@ -1072,6 +1632,9 @@ void OverlayWidget::onSelectionStateChanged(SelectionState state) {
         triggerOcrScan();
     } else {
         m_toolbar->hide();
+        if (!m_selectionModel->hasSelection()) {
+            clearAnnotationSelection();
+        }
         if (m_textBubble) m_textBubble->hideBubble();
         m_ocrService->cancel();
         m_ocrModel.clearResult();
@@ -1080,6 +1643,14 @@ void OverlayWidget::onSelectionStateChanged(SelectionState state) {
 }
 
 void OverlayWidget::onToolSelected(annotation::ToolType tool) {
+    if (tool != annotation::ToolType::None) {
+        // Switching tools while the text editor is open keeps the typed text
+        // (commit without auto-selecting, since the chosen tool stays active).
+        if (m_textEditor && m_textEditor->isVisible()) {
+            commitTextEditor(false);
+        }
+        clearAnnotationSelection();
+    }
     m_annotationEngine->setTool(tool);
     if (tool != annotation::ToolType::None) {
         setCursor(Qt::CrossCursor);
@@ -1094,40 +1665,45 @@ void OverlayWidget::onToolSelected(annotation::ToolType tool) {
 
 void OverlayWidget::onColorChanged(const QColor& color) {
     m_annotationEngine->setColor(color);
+    applySelectionColor(color);
     if (m_textEditor && m_textEditor->isVisible()) {
         m_textEditor->setStyleSheet(QString(
-            "background-color: #24242a; color: %1; border: 2px solid #1677ff; border-radius: 4px; padding: 4px 8px; font-size: %2pt; font-weight: bold;"
+            "background-color: #24242a; color: %1; border: 2px solid #1677ff; border-radius: 4px; padding: 4px 8px; font-size: %2px; font-weight: bold;"
         ).arg(color.name()).arg(m_annotationEngine->currentFontSize()));
     }
 }
 
 void OverlayWidget::onStrokeWidthChanged(int width) {
     m_annotationEngine->setStrokeWidth(width);
+    applySelectionStrokeWidth(width);
 }
 
 void OverlayWidget::onTextFontChanged(const QString& family, int size) {
     m_annotationEngine->setFontFamily(family);
     m_annotationEngine->setFontSize(size);
+    applySelectionFont(family, size);
     if (m_textEditor && m_textEditor->isVisible()) {
         QFont f = m_textEditor->font();
         if (!family.isEmpty()) f.setFamily(family);
-        f.setPointSize(size);
+        f.setPixelSize(size);
         m_textEditor->setFont(f);
         m_textEditor->setStyleSheet(QString(
-            "background-color: #24242a; color: %1; border: 2px solid #1677ff; border-radius: 4px; padding: 4px 8px; font-size: %2pt; font-weight: bold;"
+            "background-color: #24242a; color: %1; border: 2px solid #1677ff; border-radius: 4px; padding: 4px 8px; font-size: %2px; font-weight: bold;"
         ).arg(m_annotationEngine->currentColor().name()).arg(size));
-        m_textEditor->adjustSize();
+        m_textEditor->resize(m_textEditor->width(), std::clamp(size + 22, 34, 140));
     }
 }
 
 void OverlayWidget::onFilterParamsChanged(bool isBlur, int intensity) {
     m_annotationEngine->setIsBlur(isBlur);
     m_annotationEngine->setFilterIntensity(intensity);
+    applySelectionFilter(isBlur, intensity);
 }
 
 void OverlayWidget::onStepParamsChanged(int startNumber, int size) {
     m_annotationEngine->setStepStartNumber(startNumber);
     m_annotationEngine->setStepSize(size);
+    applySelectionStepSize(size);
 }
 
 void OverlayWidget::onUndo() {
@@ -1252,7 +1828,11 @@ void OverlayWidget::keyPressEvent(QKeyEvent* event) {
     }
     if (m_textEditor && m_textEditor->isVisible()) {
         if (event->key() == Qt::Key_Escape) {
-            m_textEditor->hide();
+            cancelTextEditor();
+            return;
+        }
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+            onCommitText();
             return;
         }
     }
@@ -1282,6 +1862,28 @@ void OverlayWidget::keyPressEvent(QKeyEvent* event) {
         onUndo();
     } else if (event->matches(QKeySequence::Redo)) {
         onRedo();
+    } else if (m_selectedAnnotation
+               && (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace)) {
+        deleteSelectedAnnotation();
+    } else if (m_selectedAnnotation
+               && (event->key() == Qt::Key_Left || event->key() == Qt::Key_Right
+                   || event->key() == Qt::Key_Up || event->key() == Qt::Key_Down)) {
+        const int step = (event->modifiers() & Qt::ShiftModifier) ? 10 : 1;
+        QPoint delta;
+        switch (event->key()) {
+        case Qt::Key_Left:  delta = QPoint(-step, 0); break;
+        case Qt::Key_Right: delta = QPoint(step, 0); break;
+        case Qt::Key_Up:    delta = QPoint(0, -step); break;
+        case Qt::Key_Down:  delta = QPoint(0, step); break;
+        default: break;
+        }
+        m_selectedAnnotation->translate(delta);
+        if (auto filter = std::dynamic_pointer_cast<annotation::FilterItem>(m_selectedAnnotation)) {
+            if (m_fullDesktopImage && !m_fullDesktopImage->isNull()) {
+                filter->applyFilter(*m_fullDesktopImage, m_target.dpr);
+            }
+        }
+        m_annotationEngine->notifyItemChanged();
     } else if (event->key() == Qt::Key_C && !(event->modifiers() & Qt::ControlModifier)) {
         if (m_magnifier) {
             QGuiApplication::clipboard()->setText(m_magnifier->hexColor());

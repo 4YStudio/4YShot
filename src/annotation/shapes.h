@@ -111,7 +111,13 @@ public:
     TextItem(const QPoint& pos, const QString& text, const QColor& color, int fontSize = 16, const QString& fontFamily = "");
     void draw(QPainter& painter) override;
     QRect boundingRect() const override;
+    bool contains(const QPoint& pt) const override;
     void translate(const QPoint& delta) override;
+
+    // Actual laid-out text rectangle (global coordinates, without padding).
+    QRect textRect() const;
+    // The visible dark bubble around the text (global coordinates).
+    QRect backgroundRect() const;
 
     QPoint pos;
     QString text;

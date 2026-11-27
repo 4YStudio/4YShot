@@ -54,6 +54,7 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private slots:
     void onSelectionChanged(const QRect& rect);
@@ -80,6 +81,7 @@ private slots:
     void onCopy();
     void onClose();
     void onCommitText();
+    void commitTextEditor(bool autoSelectNew);
 
 private:
     void updateCursorIcon(const QPoint& pt);
@@ -97,6 +99,29 @@ private:
     void updateTextBubble();
     bool isNearSelectionBorder(const QPoint& globalPos, int margin = 6) const;
     void showToast(const QString& msg);
+
+    // --- Annotation item selection (pointer mode) / text editing ---
+    std::shared_ptr<annotation::AnnotationItem> annotationItemAt(const QPoint& globalPos) const;
+    void selectAnnotation(const std::shared_ptr<annotation::AnnotationItem>& item);
+    void clearAnnotationSelection();
+    void deleteSelectedAnnotation();
+    QRect annotationFrameRect() const;
+    QList<QPair<HandlePosition, QRect>> annotationHandleRects() const;
+    HandlePosition annotationHandleAt(const QPoint& globalPos) const;
+    void beginAnnotationResize(HandlePosition handle);
+    void updateAnnotationResize(const QPoint& globalPos);
+    void moveSelectedAnnotation(const QPoint& globalPos);
+    void syncToolbarToSelection();
+    void applySelectionColor(const QColor& color);
+    void applySelectionStrokeWidth(int width);
+    void applySelectionFont(const QString& family, int size);
+    void applySelectionFilter(bool isBlur, int intensity);
+    void applySelectionStepSize(int size);
+    void drawAnnotationSelection(QPainter& painter) const;
+    void showTextEditorAt(const QPoint& globalPos, const QString& text,
+                          const QString& family, int fontSize, const QColor& color);
+    void openTextEditorForItem(const std::shared_ptr<annotation::TextItem>& item);
+    void cancelTextEditor();
 
     platform::ScreenTarget m_target;
     QRect m_desktopGeometry;
@@ -119,6 +144,15 @@ private:
     // Active in-progress drawing item
     std::shared_ptr<annotation::AnnotationItem> m_previewItem;
 
+    // Annotation item selected in pointer mode (can be moved / resized / restyled)
+    std::shared_ptr<annotation::AnnotationItem> m_selectedAnnotation;
+    std::shared_ptr<annotation::TextItem> m_editingTextItem;
+    bool m_annotationDragging = false;
+    bool m_annotationResizing = false;
+    HandlePosition m_annotationResizeHandle = HandlePosition::None;
+    QPoint m_annotationDragLastPos;
+    QRect m_annotationPreRect;
+    QList<QPoint> m_annotationPrePoints;
     // In-place OCR word selection state
     std::unique_ptr<core::OcrService> m_ocrService;
     core::OcrTextModel m_ocrModel;

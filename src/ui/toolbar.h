@@ -54,6 +54,14 @@ public:
     void setCanUndo(bool canUndo);
     void setCanRedo(bool canRedo);
 
+    // Show the property controls for an annotation item that is selected in
+    // pointer mode, pre-filled with that item's current values.
+    void showItemProperties(annotation::ItemType itemType, const QColor& color,
+                            int strokeWidth, const QString& family, int fontSize,
+                            bool isBlur, int intensity, int stepSize);
+    // Hide the property controls when leaving item selection.
+    void hideItemProperties();
+
 signals:
     void toolSelected(annotation::ToolType tool);
     void colorChanged(const QColor& color);

@@ -100,6 +100,10 @@ void AnnotationEngine::removeItem(std::shared_ptr<AnnotationItem> item) {
     }
 }
 
+void AnnotationEngine::notifyItemChanged() {
+    emit stateChanged();
+}
+
 void AnnotationEngine::undo() {
     if (m_items.empty()) return;
     m_undoHistory.push_back(m_items.back());

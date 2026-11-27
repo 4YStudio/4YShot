@@ -252,7 +252,7 @@ void TextItem::draw(QPainter& painter) {
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing);
 
-    QFont font = painter.font();
+    QFont font;
     if (!fontFamily.isEmpty()) {
         font.setFamily(fontFamily);
     }
@@ -260,9 +260,10 @@ void TextItem::draw(QPainter& painter) {
     font.setBold(true);
     painter.setFont(font);
 
-    QFontMetrics fm(font);
-    QRect bounds = fm.boundingRect(QRect(0, 0, 1000, 1000), Qt::AlignLeft | Qt::TextWordWrap, text);
-    QRect bgRect = bounds.translated(pos).adjusted(-6, -4, 6, 4);
+    // Paint into the same wide layout box used to measure the text, so the
+    // rendered lines always match the bubble computed by textRect().
+    const QRect layoutRect(0, 0, 1000, 1000);
+    const QRect bgRect = backgroundRect();
 
     // Dark-themed bubble
     painter.setPen(QPen(color, 1));
@@ -271,11 +272,11 @@ void TextItem::draw(QPainter& painter) {
 
     // Text
     painter.setPen(color);
-    painter.drawText(bounds.translated(pos), Qt::AlignLeft | Qt::TextWordWrap, text);
+    painter.drawText(layoutRect.translated(pos), Qt::AlignLeft | Qt::TextWordWrap, text);
     painter.restore();
 }
 
-QRect TextItem::boundingRect() const {
+QRect TextItem::textRect() const {
     QFont font;
     if (!fontFamily.isEmpty()) {
         font.setFamily(fontFamily);
@@ -283,8 +284,21 @@ QRect TextItem::boundingRect() const {
     font.setPixelSize(fontSize);
     font.setBold(true);
     QFontMetrics fm(font);
-    QRect bounds = fm.boundingRect(QRect(0, 0, 1000, 1000), Qt::AlignLeft | Qt::TextWordWrap, text);
-    return bounds.translated(pos).adjusted(-8, -6, 8, 6);
+    const QRect bounds = fm.boundingRect(QRect(0, 0, 1000, 1000), Qt::AlignLeft | Qt::TextWordWrap, text);
+    return bounds.translated(pos);
+}
+
+QRect TextItem::backgroundRect() const {
+    return textRect().adjusted(-6, -4, 6, 4);
+}
+
+QRect TextItem::boundingRect() const {
+    return backgroundRect().adjusted(-2, -2, 2, 2);
+}
+
+bool TextItem::contains(const QPoint& pt) const {
+    if (text.isEmpty()) return false;
+    return backgroundRect().contains(pt);
 }
 
 void TextItem::translate(const QPoint& delta) {

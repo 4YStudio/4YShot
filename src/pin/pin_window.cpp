@@ -200,6 +200,12 @@ QList<QRect> PinWindow::getContinuousHighlightRects() const {
 
     // Model returns rects in OCR logical space; map them into window space.
     for (const QRect& r : m_ocrModel.highlightRects()) {
+        if (debug) {
+            qInfo() << "[Highlight] modelRect" << r << "-> visual"
+                    << toVisual(r.left(), r.top(), r.width(), r.height())
+                    << "scaleX" << scaleX << "scaleY" << scaleY
+                    << "contentRect" << contentRect;
+        }
         rects.append(toVisual(r.left(), r.top(), r.width(), r.height()));
     }
 

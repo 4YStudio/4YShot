@@ -90,6 +90,8 @@ else()
     message(STATUS "ONNX Runtime not found; OCR uses the Tesseract fallback")
 endif()
 
+include(GNUInstallDirs)
+
 # Bundle PP-OCR models next to the build artifact / into the install tree.
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/models/ch_PP-OCRv4_det_infer.onnx)
     add_custom_command(TARGET 4yshot POST_BUILD
@@ -103,8 +105,6 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/models/ch_PP-OCRv4_det_infer.onnx)
         DESTINATION ${CMAKE_INSTALL_DATADIR}/4yshot/models
     )
 endif()
-
-include(GNUInstallDirs)
 
 install(TARGETS 4yshot RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES resources/4yshot.desktop

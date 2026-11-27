@@ -4,10 +4,32 @@
 #include <QPainter>
 #include <QColorDialog>
 #include <QMouseEvent>
+#include <QSignalBlocker>
 #include <algorithm>
 #include "icon_helper.h"
 
 namespace fouryshot::ui {
+
+namespace {
+
+annotation::ToolType toolTypeForItem(annotation::ItemType type)
+{
+    switch (type) {
+    case annotation::ItemType::Rectangle: return annotation::ToolType::Rectangle;
+    case annotation::ItemType::Ellipse:   return annotation::ToolType::Ellipse;
+    case annotation::ItemType::Arrow:     return annotation::ToolType::Arrow;
+    case annotation::ItemType::Line:      return annotation::ToolType::Line;
+    case annotation::ItemType::Pen:       return annotation::ToolType::Pen;
+    case annotation::ItemType::Highlighter: return annotation::ToolType::Highlighter;
+    case annotation::ItemType::StepNumber: return annotation::ToolType::StepNumber;
+    case annotation::ItemType::Text:      return annotation::ToolType::Text;
+    case annotation::ItemType::Mosaic:
+    case annotation::ItemType::Blur:      return annotation::ToolType::Mosaic;
+    }
+    return annotation::ToolType::None;
+}
+
+} // namespace
 
 PreviewBox::PreviewBox(QWidget* parent) : QWidget(parent) {
     setFixedSize(54, 26);
@@ -362,7 +384,7 @@ void Toolbar::createSubToolbar() {
     m_textSizeSpin = new QSpinBox(textPage);
     m_textSizeSpin->setRange(8, 72);
     m_textSizeSpin->setValue(m_fontSize);
-    m_textSizeSpin->setSuffix(" pt");
+    m_textSizeSpin->setSuffix(" px");
     m_textSizeSpin->setFixedWidth(75);
     m_textSizeSpin->setCursor(Qt::PointingHandCursor);
     connect(m_textSizeSpin, &QSpinBox::valueChanged, this, [this](int val) {
@@ -582,6 +604,7 @@ void Toolbar::setSelectedTool(annotation::ToolType tool) {
         m_subBar->hide();
     }
     adjustSize();
+    emit toolSelected(tool);
     emit sizeChanged();
 }
 
@@ -602,6 +625,83 @@ void Toolbar::setCanUndo(bool canUndo) {
 
 void Toolbar::setCanRedo(bool canRedo) {
     if (m_redoBtn) m_redoBtn->setEnabled(canRedo);
+}
+
+void Toolbar::showItemProperties(annotation::ItemType itemType, const QColor& color,
+                                 int strokeWidth, const QString& family, int fontSize,
+                                 bool isBlur, int intensity, int stepSize)
+{
+    m_currentColor = color;
+    m_currentWidth = strokeWidth;
+    m_fontFamily = family;
+    m_fontSize = fontSize;
+    m_isBlur = isBlur;
+    m_filterIntensity = intensity;
+    m_stepSize = stepSize;
+
+    m_previewBox->setTool(isBlur ? annotation::ToolType::Blur : toolTypeForItem(itemType));
+    m_previewBox->setColor(color);
+    m_previewBox->setStrokeWidth(strokeWidth);
+    m_previewBox->setFontFamily(family);
+    m_previewBox->setFontSize(fontSize);
+    m_previewBox->setFilter(isBlur, intensity);
+    m_previewBox->setStep(m_stepStartNumber, stepSize);
+
+    if (m_strokeSpin) { QSignalBlocker blocker(m_strokeSpin); m_strokeSpin->setValue(strokeWidth); }
+    if (m_filterSpin) { QSignalBlocker blocker(m_filterSpin); m_filterSpin->setValue(intensity); }
+    if (m_textSizeSpin) { QSignalBlocker blocker(m_textSizeSpin); m_textSizeSpin->setValue(fontSize); }
+    if (m_stepSizeSpin) { QSignalBlocker blocker(m_stepSizeSpin); m_stepSizeSpin->setValue(stepSize); }
+    if (m_fontCombo && !family.isEmpty()) {
+        QSignalBlocker blocker(m_fontCombo);
+        m_fontCombo->setCurrentFont(QFont(family));
+    }
+    if (m_mosaicBtn && m_blurBtn) {
+        QSignalBlocker blockMosaic(m_mosaicBtn);
+        QSignalBlocker blockBlur(m_blurBtn);
+        m_mosaicBtn->setChecked(!isBlur);
+        m_blurBtn->setChecked(isBlur);
+    }
+    updateColorButtonsState();
+
+    bool showColors = true;
+    switch (itemType) {
+    case annotation::ItemType::Rectangle:
+    case annotation::ItemType::Ellipse:
+    case annotation::ItemType::Line:
+    case annotation::ItemType::Arrow:
+    case annotation::ItemType::Pen:
+    case annotation::ItemType::Highlighter:
+        m_paramStack->setCurrentIndex(0);
+        break;
+    case annotation::ItemType::Mosaic:
+    case annotation::ItemType::Blur:
+        m_paramStack->setCurrentIndex(1);
+        showColors = false;
+        break;
+    case annotation::ItemType::Text:
+        m_paramStack->setCurrentIndex(2);
+        break;
+    case annotation::ItemType::StepNumber:
+        m_paramStack->setCurrentIndex(3);
+        break;
+    default:
+        return;
+    }
+
+    if (showColors) m_colorContainer->show();
+    else m_colorContainer->hide();
+
+    m_subBar->show();
+    adjustSize();
+    emit sizeChanged();
+}
+
+void Toolbar::hideItemProperties() {
+    if (m_activeTool != annotation::ToolType::None) return;
+    if (!m_subBar->isVisible()) return;
+    m_subBar->hide();
+    adjustSize();
+    emit sizeChanged();
 }
 
 } // namespace fouryshot::ui
