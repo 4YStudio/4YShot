@@ -13,14 +13,15 @@ Magnifier::Magnifier(QWidget* parent) : QWidget(parent) {
                  GRID_SIZE * DISPLAY_PIXEL_SIZE + 80);
 }
 
-void Magnifier::updateSample(const QPoint& cursorGlobalPos, const QImage& fullImage, qreal dpr) {
+void Magnifier::updateSample(const QPoint& cursorGlobalPos, const QImage& screenImage, qreal dpr,
+                             const QPoint& logicalOrigin) {
     m_cursorPos = cursorGlobalPos;
     m_dpr = dpr > 0 ? dpr : 1.0;
 
-    int physX = std::round(cursorGlobalPos.x() * m_dpr);
-    int physY = std::round(cursorGlobalPos.y() * m_dpr);
+    int physX = std::round((cursorGlobalPos.x() - logicalOrigin.x()) * m_dpr);
+    int physY = std::round((cursorGlobalPos.y() - logicalOrigin.y()) * m_dpr);
 
-    if (fullImage.isNull()) {
+    if (screenImage.isNull()) {
         m_sampledImage = QImage();
         m_centerColor = Qt::black;
     } else {
@@ -38,11 +39,11 @@ void Magnifier::updateSample(const QPoint& cursorGlobalPos, const QImage& fullIm
                 int sampleCount = 0;
                 for (int dy = 0; dy < m_pixelsPerCell; ++dy) {
                     int y = sampleStartY + cellY * m_pixelsPerCell + dy;
-                    if (y < 0 || y >= fullImage.height()) continue;
+                    if (y < 0 || y >= screenImage.height()) continue;
                     for (int dx = 0; dx < m_pixelsPerCell; ++dx) {
                         int x = sampleStartX + cellX * m_pixelsPerCell + dx;
-                        if (x < 0 || x >= fullImage.width()) continue;
-                        QRgb pixel = fullImage.pixel(x, y);
+                        if (x < 0 || x >= screenImage.width()) continue;
+                        QRgb pixel = screenImage.pixel(x, y);
                         red += qRed(pixel);
                         green += qGreen(pixel);
                         blue += qBlue(pixel);
@@ -58,8 +59,8 @@ void Magnifier::updateSample(const QPoint& cursorGlobalPos, const QImage& fullIm
             }
         }
 
-        if (physX >= 0 && physX < fullImage.width() && physY >= 0 && physY < fullImage.height()) {
-            m_centerColor = fullImage.pixelColor(physX, physY);
+        if (physX >= 0 && physX < screenImage.width() && physY >= 0 && physY < screenImage.height()) {
+            m_centerColor = screenImage.pixelColor(physX, physY);
         } else {
             m_centerColor = Qt::black;
         }

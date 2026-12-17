@@ -29,8 +29,7 @@ public:
     explicit OverlayWidget(
         const platform::ScreenTarget& target,
         const QRect& desktopGeometry,
-        const QPixmap& fullDesktopPixmap,
-        std::shared_ptr<QImage> fullDesktopImage,
+        const QList<platform::ScreenTarget>& screens,
         std::shared_ptr<SelectionModel> selectionModel,
         std::shared_ptr<annotation::AnnotationEngine> annotationEngine,
         std::vector<QRect> smartSeeds = {},
@@ -89,6 +88,11 @@ private:
     void updateToolbarPosition();
     QPixmap renderSelectedAreaWithAnnotations() const;
 
+    // Compose a global logical region from the per-screen native images.
+    QImage composeRegion(const QRect& globalLogical, qreal outDpr) const;
+    qreal regionDpr(const QRect& globalLogical) const;
+    void refreshFilterItem(annotation::FilterItem& filter) const;
+
     void triggerOcrScan();
     int findOcrWordAt(const QPoint& localPos) const;
     int findNearestOcrWordAt(const QPoint& localPos) const;
@@ -126,9 +130,8 @@ private:
     platform::ScreenTarget m_target;
     QRect m_desktopGeometry;
     std::vector<QRect> m_smartSeeds; // 全局逻辑坐标的窗口 seed
-    QPixmap m_fullDesktopPixmap;
+    QList<platform::ScreenTarget> m_screens; // 每块屏的原生截图（按逻辑坐标合成）
     QPixmap m_screenPixmap;
-    std::shared_ptr<QImage> m_fullDesktopImage;
     std::shared_ptr<SelectionModel> m_selectionModel;
     std::shared_ptr<annotation::AnnotationEngine> m_annotationEngine;
 

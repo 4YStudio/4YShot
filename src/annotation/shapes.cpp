@@ -311,31 +311,25 @@ FilterItem::FilterItem(const QRect& rect, bool isBlur, int intensity)
     this->type = isBlur ? ItemType::Blur : ItemType::Mosaic;
 }
 
-void FilterItem::applyFilter(const QImage& sourceImage, qreal dpr) {
+void FilterItem::applyFilterCrop(const QImage& sourceCrop, qreal dpr) {
+    if (sourceCrop.isNull()) {
+        filteredImage = QImage();
+        return;
+    }
     if (dpr <= 0) dpr = 1.0;
-    QRect normalizedRect = rect.normalized();
-    QRect physRect(
-        std::round(normalizedRect.x() * dpr),
-        std::round(normalizedRect.y() * dpr),
-        std::round(normalizedRect.width() * dpr),
-        std::round(normalizedRect.height() * dpr)
-    );
-    QRect validPhysRect = physRect.intersected(sourceImage.rect());
-    if (validPhysRect.isEmpty()) return;
-
-    QImage crop = sourceImage.copy(validPhysRect);
+    QImage crop = sourceCrop;
     if (isBlur) {
         int radius = std::max(2, intensity);
-        int w = std::max(2, validPhysRect.width() / radius);
-        int h = std::max(2, validPhysRect.height() / radius);
+        int w = std::max(2, crop.width() / radius);
+        int h = std::max(2, crop.height() / radius);
         crop = crop.scaled(w, h, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-        crop = crop.scaled(validPhysRect.width(), validPhysRect.height(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        crop = crop.scaled(sourceCrop.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
     } else {
         int blockSize = std::max(4, static_cast<int>(intensity * dpr));
-        int w = std::max(1, validPhysRect.width() / blockSize);
-        int h = std::max(1, validPhysRect.height() / blockSize);
+        int w = std::max(1, crop.width() / blockSize);
+        int h = std::max(1, crop.height() / blockSize);
         crop = crop.scaled(w, h, Qt::IgnoreAspectRatio, Qt::FastTransformation);
-        crop = crop.scaled(validPhysRect.width(), validPhysRect.height(), Qt::IgnoreAspectRatio, Qt::FastTransformation);
+        crop = crop.scaled(sourceCrop.size(), Qt::IgnoreAspectRatio, Qt::FastTransformation);
     }
     filteredImage = crop;
 }

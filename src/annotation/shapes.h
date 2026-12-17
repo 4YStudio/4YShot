@@ -131,7 +131,9 @@ public:
     void draw(QPainter& painter) override;
     QRect boundingRect() const override;
     void translate(const QPoint& delta) override;
-    void applyFilter(const QImage& sourceImage, qreal dpr = 1.0);
+    // sourceCrop already covers rect.normalized() at `dpr` pixels per logical
+    // pixel; FilterItem only needs to pixelate/blur it.
+    void applyFilterCrop(const QImage& sourceCrop, qreal dpr = 1.0);
 
     QRect rect;
     bool isBlur = false;

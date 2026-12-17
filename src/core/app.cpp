@@ -131,16 +131,14 @@ int App::run() {
 
         QElapsedTimer fullTimer;
         fullTimer.start();
-        QPixmap fullDesktop;
-        std::shared_ptr<QImage> fullDesktopImage;
         QRect combinedGeometry;
         QList<platform::ScreenTarget> screens;
-        const bool fullOk = m_captureManager.captureDesktop(
-            fullDesktop, fullDesktopImage, combinedGeometry, screens);
+        const bool fullOk = m_captureManager.captureDesktop(combinedGeometry, screens);
         QTextStream(stdout) << "FULL-CAPTURE "
                             << (fullOk ? "OK" : "FAIL")
                             << " " << fullTimer.elapsed() << "ms"
-                            << " " << fullDesktop.width() << "x" << fullDesktop.height()
+                            << " " << combinedGeometry.width() << "x" << combinedGeometry.height()
+                            << " screens=" << screens.size()
                             << Qt::endl;
         return fullOk ? 0 : 1;
     }
@@ -375,13 +373,11 @@ void App::startCapture() {
     if (!smartSeeds.empty())
         qDebug() << "[SmartSeed] collected" << smartSeeds.size() << "window regions";
 
-    QPixmap fullDesktop;
-    std::shared_ptr<QImage> fullDesktopImage;
     QRect combinedGeometry;
     QList<platform::ScreenTarget> screens;
 
-    bool ok = m_captureManager.captureDesktop(fullDesktop, fullDesktopImage, combinedGeometry, screens);
-    if (!ok || fullDesktop.isNull()) {
+    bool ok = m_captureManager.captureDesktop(combinedGeometry, screens);
+    if (!ok || screens.isEmpty()) {
         qWarning() << "Desktop capture failed!";
         m_isCapturing = false;
         if (!m_isDaemon && m_activePins.empty()) {
@@ -397,7 +393,7 @@ void App::startCapture() {
     m_activeOverlays.clear();
     for (const auto& target : screens) {
         auto* overlay = new ui::OverlayWidget(
-            target, combinedGeometry, fullDesktop, fullDesktopImage,
+            target, combinedGeometry, screens,
             m_selectionModel, m_annotationEngine, smartSeeds
         );
         connect(overlay, &ui::OverlayWidget::captureCompleted, this, &App::onCaptureFinished);

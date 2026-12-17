@@ -12,7 +12,8 @@ class Magnifier : public QWidget {
 public:
     explicit Magnifier(QWidget* parent = nullptr);
 
-    void updateSample(const QPoint& cursorGlobalPos, const QImage& fullImage, qreal dpr = 1.0);
+    void updateSample(const QPoint& cursorGlobalPos, const QImage& screenImage, qreal dpr = 1.0,
+                      const QPoint& logicalOrigin = QPoint());
     void adjustZoom(int wheelSteps);
     QColor currentColor() const;
     QString hexColor() const;

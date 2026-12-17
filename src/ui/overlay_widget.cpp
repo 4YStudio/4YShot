@@ -70,8 +70,7 @@ QRect resizedAnnotationRect(const QRect& base, HandlePosition handle, const QPoi
 OverlayWidget::OverlayWidget(
     const platform::ScreenTarget& target,
     const QRect& desktopGeometry,
-    const QPixmap& fullDesktopPixmap,
-    std::shared_ptr<QImage> fullDesktopImage,
+    const QList<platform::ScreenTarget>& screens,
     std::shared_ptr<SelectionModel> selectionModel,
     std::shared_ptr<annotation::AnnotationEngine> annotationEngine,
     std::vector<QRect> smartSeeds,
@@ -80,8 +79,7 @@ OverlayWidget::OverlayWidget(
     m_target(target),
     m_desktopGeometry(desktopGeometry),
     m_smartSeeds(std::move(smartSeeds)),
-    m_fullDesktopPixmap(fullDesktopPixmap),
-    m_fullDesktopImage(fullDesktopImage),
+    m_screens(screens),
     m_selectionModel(selectionModel),
     m_annotationEngine(annotationEngine) {
 
@@ -95,16 +93,13 @@ OverlayWidget::OverlayWidget(
     }
     setGeometry(m_target.logicalGeometry);
 
-    // Pre-slice screen background with exact DPR for 1:1 hardware blit
-    if (!m_fullDesktopPixmap.isNull()) {
-        QRect srcRect(
-            std::round((m_target.logicalGeometry.x() - m_desktopGeometry.x()) * m_target.dpr),
-            std::round((m_target.logicalGeometry.y() - m_desktopGeometry.y()) * m_target.dpr),
-            std::round(m_target.logicalGeometry.width() * m_target.dpr),
-            std::round(m_target.logicalGeometry.height() * m_target.dpr)
-        );
-        m_screenPixmap = m_fullDesktopPixmap.copy(srcRect);
-        m_screenPixmap.setDevicePixelRatio(m_target.dpr);
+    // This screen's own native screenshot: never slice a shared desktop
+    // canvas, because mixed-DPI screens have no common pixel scale.
+    if (!m_target.image.isNull()) {
+        m_screenPixmap = QPixmap::fromImage(m_target.image);
+        if (m_target.dpr > 0.0) {
+            m_screenPixmap.setDevicePixelRatio(m_target.dpr);
+        }
     }
 
     // Magnifier
@@ -176,15 +171,9 @@ OverlayWidget::OverlayWidget(
 }
 
 void OverlayWidget::startSmartDetect() {
-    if (!m_fullDesktopImage || m_fullDesktopImage->isNull())
+    const QImage crop = m_target.image;
+    if (crop.isNull())
         return;
-    QRect srcRect(
-        std::round((m_target.logicalGeometry.x() - m_desktopGeometry.x()) * m_target.dpr),
-        std::round((m_target.logicalGeometry.y() - m_desktopGeometry.y()) * m_target.dpr),
-        std::round(m_target.logicalGeometry.width() * m_target.dpr),
-        std::round(m_target.logicalGeometry.height() * m_target.dpr)
-    );
-    QImage crop = m_fullDesktopImage->copy(srcRect);
     // 把全局逻辑坐标的窗口 seed 换算成本屏物理坐标
     std::vector<QRect> seedsPhys;
     seedsPhys.reserve(m_smartSeeds.size());
@@ -241,7 +230,7 @@ QRect OverlayWidget::screenBoundsPhysical() const {
 void OverlayWidget::showOverlay() {
     if (ocrOverlayDbg())
         qWarning() << "[OvShow] target" << m_target.logicalGeometry << "dpr" << m_target.dpr
-                   << "desktop" << m_desktopGeometry << "pixmapSz" << m_fullDesktopPixmap.size();
+                   << "desktop" << m_desktopGeometry << "imageSz" << m_target.image.size();
     showFullScreen();
     raise();
     activateWindow();
@@ -288,17 +277,13 @@ void OverlayWidget::triggerOcrScan() {
     QRect globalSel = m_selectionModel->rect();
     if (globalSel.width() < 10 || globalSel.height() < 10) return;
 
-    QRect physRect(
-        std::round((globalSel.x() - m_desktopGeometry.x()) * m_target.dpr),
-        std::round((globalSel.y() - m_desktopGeometry.y()) * m_target.dpr),
-        std::round(globalSel.width() * m_target.dpr),
-        std::round(globalSel.height() * m_target.dpr)
-    );
-    QPixmap crop = m_fullDesktopPixmap.copy(physRect);
+    const qreal dpr = regionDpr(globalSel);
+    QImage composed = composeRegion(globalSel, dpr);
+    if (composed.isNull()) return;
+    QPixmap crop = QPixmap::fromImage(composed);
     if (crop.isNull()) return;
     if (ocrOverlayDbg())
-        qWarning() << "[OvScan] dpr" << m_target.dpr << "pixDpr" << m_fullDesktopPixmap.devicePixelRatio()
-                   << "globalSel" << globalSel << "physRect" << physRect << "crop" << crop.size()
+        qWarning() << "[OvScan] dpr" << dpr << "globalSel" << globalSel << "crop" << crop.size()
                    << "desktopGeom" << m_desktopGeometry << "targetGeom" << m_target.logicalGeometry;
     crop.save("/tmp/ov_crop.png");
 
@@ -307,7 +292,7 @@ void OverlayWidget::triggerOcrScan() {
         m_textBubble->hideBubble();
     }
 
-    m_ocrService->recognizeAsync(crop, m_target.dpr, [this](const core::OcrResult& res) {
+    m_ocrService->recognizeAsync(crop, dpr, [this](const core::OcrResult& res) {
         if (res.success) {
             m_ocrModel.setResult(res);
             if (ocrOverlayDbg()) {
@@ -412,17 +397,11 @@ void OverlayWidget::paintEvent(QPaintEvent* event) {
         return;
     }
 
-    // 1. Draw desktop background slice (1:1 hardware blit if pre-sliced)
+    // 1. Draw this screen's own native screenshot (1:1 blit)
     if (!m_screenPixmap.isNull()) {
         painter.drawPixmap(0, 0, m_screenPixmap);
-    } else if (!m_fullDesktopPixmap.isNull()) {
-        QRect srcRect(
-            std::round((m_target.logicalGeometry.x() - m_desktopGeometry.x()) * m_target.dpr),
-            std::round((m_target.logicalGeometry.y() - m_desktopGeometry.y()) * m_target.dpr),
-            std::round(m_target.logicalGeometry.width() * m_target.dpr),
-            std::round(m_target.logicalGeometry.height() * m_target.dpr)
-        );
-        painter.drawPixmap(rect(), m_fullDesktopPixmap, srcRect);
+    } else if (!m_target.image.isNull()) {
+        painter.drawImage(rect(), m_target.image);
     }
 
     QRect globalSel = m_selectionModel->rect();
@@ -761,9 +740,7 @@ void OverlayWidget::mouseMoveEvent(QMouseEvent* event) {
 
     // 1. Update magnifier during new selection or idle
     if (state == SelectionState::Idle || state == SelectionState::Selecting) {
-        if (m_fullDesktopImage && !m_fullDesktopImage->isNull()) {
-            m_magnifier->updateSample(globalPos, *m_fullDesktopImage, m_target.dpr);
-        }
+        m_magnifier->updateSample(globalPos, m_target.image, m_target.dpr, m_target.logicalGeometry.topLeft());
         positionMagnifier(localPos);
         m_magnifier->show();
     } else {
@@ -850,9 +827,7 @@ void OverlayWidget::mouseMoveEvent(QMouseEvent* event) {
                 pathItem->addPoint(globalPos);
             } else if (auto filterItem = std::dynamic_pointer_cast<annotation::FilterItem>(m_previewItem)) {
                 filterItem->rect = QRect(m_dragStartPos, globalPos).normalized();
-                if (m_fullDesktopImage) {
-                    filterItem->applyFilter(*m_fullDesktopImage, m_target.dpr);
-                }
+                refreshFilterItem(*filterItem);
             }
             update();
         }
@@ -1007,9 +982,8 @@ void OverlayWidget::wheelEvent(QWheelEvent* event) {
     }
 
     QPoint localPos = event->position().toPoint();
-    if (m_fullDesktopImage && !m_fullDesktopImage->isNull()) {
-        m_magnifier->updateSample(event->globalPosition().toPoint(), *m_fullDesktopImage, m_target.dpr);
-    }
+    m_magnifier->updateSample(event->globalPosition().toPoint(), m_target.image, m_target.dpr,
+                              m_target.logicalGeometry.topLeft());
     positionMagnifier(localPos);
     m_magnifier->show();
     event->accept();
@@ -1377,9 +1351,7 @@ void OverlayWidget::updateAnnotationResize(const QPoint& globalPos)
         const QRect rect = resizedAnnotationRect(m_annotationPreRect, m_annotationResizeHandle, globalPos);
         if (rect != filter->rect.normalized()) {
             filter->rect = rect;
-            if (m_fullDesktopImage && !m_fullDesktopImage->isNull()) {
-                filter->applyFilter(*m_fullDesktopImage, m_target.dpr);
-            }
+            refreshFilterItem(*filter);
             changed = true;
         }
     } else if (auto line = std::dynamic_pointer_cast<annotation::LineItem>(item)) {
@@ -1424,9 +1396,7 @@ void OverlayWidget::moveSelectedAnnotation(const QPoint& globalPos)
     m_annotationDragLastPos = globalPos;
     m_selectedAnnotation->translate(delta);
     if (auto filter = std::dynamic_pointer_cast<annotation::FilterItem>(m_selectedAnnotation)) {
-        if (m_fullDesktopImage && !m_fullDesktopImage->isNull()) {
-            filter->applyFilter(*m_fullDesktopImage, m_target.dpr);
-        }
+        refreshFilterItem(*filter);
     }
     m_annotationEngine->notifyItemChanged();
 }
@@ -1520,9 +1490,7 @@ void OverlayWidget::applySelectionFilter(bool isBlur, int intensity)
     filter->isBlur = isBlur;
     filter->intensity = intensity;
     filter->type = isBlur ? annotation::ItemType::Blur : annotation::ItemType::Mosaic;
-    if (m_fullDesktopImage && !m_fullDesktopImage->isNull()) {
-        filter->applyFilter(*m_fullDesktopImage, m_target.dpr);
-    }
+    refreshFilterItem(*filter);
     m_annotationEngine->notifyItemChanged();
 }
 
@@ -1714,19 +1682,32 @@ void OverlayWidget::onRedo() {
     m_annotationEngine->redo();
 }
 
+QImage OverlayWidget::composeRegion(const QRect& globalLogical, qreal outDpr) const {
+    return platform::composeLogicalRegion(m_screens, globalLogical, outDpr);
+}
+
+qreal OverlayWidget::regionDpr(const QRect& globalLogical) const {
+    const qreal dpr = platform::maxRegionDpr(m_screens, globalLogical);
+    if (dpr > 0.0) return dpr;
+    return m_target.dpr > 0.0 ? m_target.dpr : 1.0;
+}
+
+void OverlayWidget::refreshFilterItem(annotation::FilterItem& filter) const {
+    const QRect rect = filter.rect.normalized();
+    if (rect.isEmpty()) return;
+    const qreal dpr = regionDpr(rect);
+    filter.applyFilterCrop(composeRegion(rect, dpr), dpr);
+}
+
 QPixmap OverlayWidget::renderSelectedAreaWithAnnotations() const {
     QRect globalSel = m_selectionModel->rect();
     if (globalSel.isEmpty()) return QPixmap();
 
-    QRect physRect(
-        std::round((globalSel.x() - m_desktopGeometry.x()) * m_target.dpr),
-        std::round((globalSel.y() - m_desktopGeometry.y()) * m_target.dpr),
-        std::round(globalSel.width() * m_target.dpr),
-        std::round(globalSel.height() * m_target.dpr)
-    );
-
-    QPixmap crop = m_fullDesktopPixmap.copy(physRect);
-    crop.setDevicePixelRatio(m_target.dpr);
+    const qreal dpr = regionDpr(globalSel);
+    QImage composed = composeRegion(globalSel, dpr);
+    if (composed.isNull()) return QPixmap();
+    QPixmap crop = QPixmap::fromImage(composed);
+    crop.setDevicePixelRatio(dpr);
 
     QPainter painter(&crop);
     painter.setRenderHint(QPainter::Antialiasing);
@@ -1764,24 +1745,19 @@ void OverlayWidget::onPin() {
 }
 
 void OverlayWidget::onLongCapture() {
-    if (!m_selectionModel->hasSelection() || !m_fullDesktopImage || m_fullDesktopImage->isNull()) {
+    if (!m_selectionModel->hasSelection()) {
         return;
     }
 
-    QRect globalRegion = m_selectionModel->rect();
-    QRect physicalRegion(
-        std::round((globalRegion.x() - m_desktopGeometry.x()) * m_target.dpr),
-        std::round((globalRegion.y() - m_desktopGeometry.y()) * m_target.dpr),
-        std::round(globalRegion.width() * m_target.dpr),
-        std::round(globalRegion.height() * m_target.dpr)
-    );
-    QImage firstSegment = m_fullDesktopImage->copy(physicalRegion);
+    const QRect globalRegion = m_selectionModel->rect();
+    const qreal dpr = regionDpr(globalRegion);
+    QImage firstSegment = composeRegion(globalRegion, dpr);
     if (firstSegment.isNull()) {
         showToast("无法读取当前选区，请重新选择区域");
         return;
     }
 
-    emit longCaptureRequested(firstSegment, globalRegion, m_target.dpr);
+    emit longCaptureRequested(firstSegment, globalRegion, dpr);
 }
 
 void OverlayWidget::onSave() {
@@ -1879,9 +1855,7 @@ void OverlayWidget::keyPressEvent(QKeyEvent* event) {
         }
         m_selectedAnnotation->translate(delta);
         if (auto filter = std::dynamic_pointer_cast<annotation::FilterItem>(m_selectedAnnotation)) {
-            if (m_fullDesktopImage && !m_fullDesktopImage->isNull()) {
-                filter->applyFilter(*m_fullDesktopImage, m_target.dpr);
-            }
+            refreshFilterItem(*filter);
         }
         m_annotationEngine->notifyItemChanged();
     } else if (event->key() == Qt::Key_C && !(event->modifiers() & Qt::ControlModifier)) {

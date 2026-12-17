@@ -38,8 +38,6 @@ void CaptureManager::warmUp() {
 }
 
 bool CaptureManager::captureDesktop(
-    QPixmap& outPixmap,
-    std::shared_ptr<QImage>& outImage,
     QRect& outCombinedGeometry,
     QList<ScreenTarget>& outScreens
 ) {
@@ -56,56 +54,38 @@ bool CaptureManager::captureDesktop(
         target.screen = screen;
         target.name = screen->name();
         target.logicalGeometry = screen->geometry();
-        target.dpr = screen->devicePixelRatio();
+        target.dpr = screen->devicePixelRatio() > 0 ? screen->devicePixelRatio() : 1.0;
         combined = combined.united(target.logicalGeometry);
         outScreens.append(target);
     }
     outCombinedGeometry = combined;
 
     // Fast path: raw per-screen pixels over the authorized KWin ScreenShot2
-    // interface. No helper process, no PNG encode/decode.
+    // interface. Every screen keeps its own native resolution; consumers
+    // compose logical regions from these images on demand.
     QElapsedTimer fastTimer;
     fastTimer.start();
-    if (captureViaKWinScreens(outPixmap, outImage, combined, outScreens)) {
+    if (captureViaKWinScreens(combined, outScreens)) {
         qInfo() << "[4YShot Performance] KWin full-desktop capture:" << fastTimer.elapsed() << "ms"
-                << "Canvas:" << outPixmap.size()
-                << "Scale:" << (outScreens.isEmpty() ? 0.0 : outScreens.constFirst().dpr);
+                << "Screens:" << outScreens.size();
         return true;
     }
 
     // Fallback: spawn Spectacle (slower: process startup + PNG round-trip).
-    bool ok = captureViaSpectacle(outPixmap, outImage);
-    if (!ok || outPixmap.isNull()) {
-        return false;
+    if (captureViaSpectacle(combined, outScreens)) {
+        qInfo() << "[4YShot Performance] Spectacle full-desktop capture:" << fastTimer.elapsed() << "ms"
+                << "Screens:" << outScreens.size();
+        return true;
     }
-
-    // Determine actual canvas scale of the captured multi-screen buffer
-    qreal scaleX = combined.width() > 0 ? static_cast<qreal>(outPixmap.width()) / combined.width() : 1.0;
-    qreal scaleY = combined.height() > 0 ? static_cast<qreal>(outPixmap.height()) / combined.height() : 1.0;
-
-    for (auto& target : outScreens) {
-        target.dpr = scaleX;
-        target.physicalGeometry = QRect(
-            std::round((target.logicalGeometry.x() - combined.x()) * scaleX),
-            std::round((target.logicalGeometry.y() - combined.y()) * scaleY),
-            std::round(target.logicalGeometry.width() * scaleX),
-            std::round(target.logicalGeometry.height() * scaleY)
-        );
-    }
-
-    return true;
+    return false;
 }
 
 bool CaptureManager::captureViaKWinScreens(
-    QPixmap& outPixmap,
-    std::shared_ptr<QImage>& outImage,
     const QRect& combinedGeometry,
     QList<ScreenTarget>& outScreens
 ) {
     if (outScreens.isEmpty() || combinedGeometry.isEmpty()) return false;
 
-    QList<QImage> images;
-    images.reserve(outScreens.size());
     for (auto& target : outScreens) {
         if (!target.screen || target.logicalGeometry.isEmpty()) return false;
         QImage image;
@@ -122,54 +102,131 @@ bool CaptureManager::captureViaKWinScreens(
                     << "(" << scaleX << "x" << scaleY << ") - falling back to Spectacle";
             return false;
         }
-        // Mixed-DPI desktops are supported here: each screen keeps its own
-        // scale and is placed on the canvas at its logical offset scaled by
-        // its own DPI. This keeps every screen at native resolution (Spectacle
-        // would upscale the whole desktop to a single uniform factor instead,
-        // producing a blurry canvas on mixed-DPI setups).
+        // Mixed-DPI desktops: each screen keeps its own native image. Do not
+        // flatten them into one canvas at per-screen offsets: logical offset
+        // * own scale makes different-DPI neighbours overlap.
         target.dpr = scaleX;
-        images.append(image);
+        target.image = image;
     }
 
-    int canvasWidth = 0;
-    int canvasHeight = 0;
-    for (int i = 0; i < outScreens.size(); ++i) {
-        auto& target = outScreens[i];
-        const QPoint physicalOrigin(
-            std::round((target.logicalGeometry.x() - combinedGeometry.x()) * target.dpr),
-            std::round((target.logicalGeometry.y() - combinedGeometry.y()) * target.dpr)
+    // Diagnostics only: place native images on a non-overlapping grid using
+    // the largest screen scale so their footprints never intersect.
+    qreal layoutScale = 1.0;
+    for (const auto& target : outScreens) layoutScale = std::max(layoutScale, target.dpr);
+    for (auto& target : outScreens) {
+        target.physicalGeometry = QRect(
+            QPoint(
+                std::round((target.logicalGeometry.x() - combinedGeometry.x()) * layoutScale),
+                std::round((target.logicalGeometry.y() - combinedGeometry.y()) * layoutScale)
+            ),
+            target.image.size()
         );
-        target.physicalGeometry = QRect(physicalOrigin, images[i].size());
-        canvasWidth = std::max(canvasWidth, physicalOrigin.x() + images[i].width());
-        canvasHeight = std::max(canvasHeight, physicalOrigin.y() + images[i].height());
     }
-
-    QImage canvas(canvasWidth, canvasHeight, QImage::Format_ARGB32_Premultiplied);
-    if (canvas.isNull()) return false;
-    canvas.fill(Qt::transparent);
-    QPainter painter(&canvas);
-    for (int i = 0; i < outScreens.size(); ++i) {
-        painter.drawImage(outScreens[i].physicalGeometry.topLeft(), images[i]);
-    }
-    painter.end();
-
-    auto image = std::make_shared<QImage>(canvas);
-    outPixmap = QPixmap::fromImage(*image);
-    outImage = std::move(image);
-    return !outPixmap.isNull();
+    return true;
 }
 
-bool CaptureManager::captureViaSpectacle(QPixmap& outPixmap, std::shared_ptr<QImage>& outImage) {
-    auto image = std::make_shared<QImage>();
-    if (!captureViaSpectacleImage(*image)) return false;
-    outPixmap = QPixmap::fromImage(*image);
-    outImage = std::move(image);
-    return !outPixmap.isNull();
+bool CaptureManager::captureViaSpectacle(const QRect& combinedGeometry, QList<ScreenTarget>& outScreens) {
+    QImage fullImage;
+    if (!captureViaSpectacleImage(fullImage)) return false;
+    if (fullImage.isNull() || combinedGeometry.isEmpty()) return false;
+
+    // Spectacle renders the whole desktop at one uniform scale, so we can
+    // split it into per-screen native images that fit the same model.
+    const qreal scaleX = static_cast<qreal>(fullImage.width()) / combinedGeometry.width();
+    const qreal scaleY = static_cast<qreal>(fullImage.height()) / combinedGeometry.height();
+    if (scaleX <= 0.0 || scaleY <= 0.0) return false;
+
+    for (auto& target : outScreens) {
+        QRect physRect(
+            std::round((target.logicalGeometry.x() - combinedGeometry.x()) * scaleX),
+            std::round((target.logicalGeometry.y() - combinedGeometry.y()) * scaleY),
+            std::round(target.logicalGeometry.width() * scaleX),
+            std::round(target.logicalGeometry.height() * scaleY)
+        );
+        target.dpr = scaleX;
+        target.physicalGeometry = physRect;
+        target.image = fullImage.copy(physRect.intersected(fullImage.rect()));
+        if (target.image.isNull()) return false;
+    }
+    return true;
 }
 
 bool CaptureManager::captureRegionImage(const QRect& logicalRegion, QImage& outImage, QString* error) {
     if (error) error->clear();
     return captureViaKWinArea(logicalRegion, outImage, error);
+}
+
+namespace {
+
+qreal screenScaleX(const ScreenTarget& target) {
+    return target.logicalGeometry.width() > 0
+        ? static_cast<qreal>(target.image.width()) / target.logicalGeometry.width()
+        : 1.0;
+}
+
+qreal screenScaleY(const ScreenTarget& target) {
+    return target.logicalGeometry.height() > 0
+        ? static_cast<qreal>(target.image.height()) / target.logicalGeometry.height()
+        : 1.0;
+}
+
+} // namespace
+
+QImage composeLogicalRegion(const QList<ScreenTarget>& screens, const QRect& globalLogical, qreal outDpr) {
+    if (globalLogical.isEmpty()) return QImage();
+    if (outDpr <= 0.0) outDpr = 1.0;
+
+    const int outWidth = std::max(1, qRound(globalLogical.width() * outDpr));
+    const int outHeight = std::max(1, qRound(globalLogical.height() * outDpr));
+    QImage out(outWidth, outHeight, QImage::Format_ARGB32_Premultiplied);
+    if (out.isNull()) return QImage();
+    out.fill(Qt::transparent);
+
+    QPainter painter(&out);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    for (const auto& target : screens) {
+        if (target.image.isNull() || target.logicalGeometry.isEmpty()) continue;
+        const QRect inter = globalLogical.intersected(target.logicalGeometry);
+        if (inter.isEmpty()) continue;
+
+        const qreal sx = screenScaleX(target);
+        const qreal sy = screenScaleY(target);
+        QRect srcRect(
+            qRound((inter.x() - target.logicalGeometry.x()) * sx),
+            qRound((inter.y() - target.logicalGeometry.y()) * sy),
+            qRound(inter.width() * sx),
+            qRound(inter.height() * sy)
+        );
+        srcRect = srcRect.intersected(target.image.rect());
+        if (srcRect.isEmpty()) continue;
+
+        const QRect dstRect(
+            qRound((inter.x() - globalLogical.x()) * outDpr),
+            qRound((inter.y() - globalLogical.y()) * outDpr),
+            qRound(inter.width() * outDpr),
+            qRound(inter.height() * outDpr)
+        );
+        if (dstRect.isEmpty()) continue;
+
+        if (qAbs(sx - outDpr) < 0.005 && qAbs(sy - outDpr) < 0.005) {
+            // Native scale: copy pixels 1:1 so screenshots stay crisp.
+            painter.drawImage(dstRect.topLeft(), target.image, srcRect);
+        } else {
+            painter.drawImage(dstRect, target.image, srcRect);
+        }
+    }
+    painter.end();
+    return out;
+}
+
+qreal maxRegionDpr(const QList<ScreenTarget>& screens, const QRect& globalLogical) {
+    qreal best = 0.0;
+    for (const auto& target : screens) {
+        if (target.image.isNull() || target.logicalGeometry.isEmpty()) continue;
+        if (!globalLogical.intersects(target.logicalGeometry)) continue;
+        best = std::max(best, std::max(screenScaleX(target), screenScaleY(target)));
+    }
+    return best;
 }
 
 bool CaptureManager::captureViaKWinArea(const QRect& logicalRegion, QImage& outImage, QString* error) {
