@@ -520,7 +520,11 @@ void App::onLongCaptureRequested(const QImage& firstSegment, const QRect& global
         connect(m_longCaptureWatcher, &QFutureWatcher<QImage>::finished,
                 this, &App::onLongCaptureFrameReady);
     }
-    m_longCapturePollTimer->setInterval(120);
+    // Wait for KWin's window-open animation to settle before the first live
+    // capture. While the overlay is still scaling in (the default "Scale"
+    // effect takes ~200 ms), its blue dashed frame is temporarily pulled
+    // inside the selection and would be baked into the first stitched frame.
+    m_longCapturePollTimer->setInterval(400);
     m_longCapturePollTimer->start();
 }
 
